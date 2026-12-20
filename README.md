@@ -26,7 +26,7 @@
 先获取源码，再选择一种运行方式。
 
 ```sh
-git clone https://github.com/chy520lyl-star/AutoCheckin-Plus.git
+git clone https://github.com/jibing7891/AutoCheckin-Plus.git
 cd AutoCheckin-Plus
 ```
 
