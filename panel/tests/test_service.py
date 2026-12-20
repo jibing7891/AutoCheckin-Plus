@@ -1,0 +1,1996 @@
+"""CheckInService + scheduler tests — newapi.check_in is stubbed, DB is real."""
+import asyncio
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from panel import newapi, scheduler
+from panel.service import CheckInService, CredentialCheck, attempt_gate, window_start
+from panel.store import Account, AccountStore
+
+
+@pytest.fixture
+def store():
+	with tempfile.TemporaryDirectory() as tmpdir:
+		yield AccountStore(Path(tmpdir) / 'test.db')
+
+
+@pytest.fixture
+def service(store):
+	return CheckInService(store)
+
+
+@pytest.fixture
+def stub(monkeypatch):
+	"""Replace the protocol client with a recorder returning a canned Outcome."""
+	calls: list[newapi.Login] = []
+	box = {
+		'outcome': newapi.Outcome(True, True, 1.0, 1.25, session='fresh', username='alice'),
+		'site': newapi.SiteInfo(base_url='https://x.test'),
+		'checkin_log': None,  # what the site's quota log reports, epoch seconds
+		'status': newapi.CheckinStatus(),  # what a status route reports; all-None = no route
+	}
+
+	async def check_in(login, site=None):
+		calls.append(login)
+		if isinstance(box['outcome'], Exception):
+			raise box['outcome']
+		return box['outcome']
+
+	async def probe(base_url):
+		return box['site']
+
+	async def last_checkin_at(base_url, **_):
+		return box['checkin_log']
+
+	async def checkin_status(base_url, path, **_):
+		return box['status']
+
+	monkeypatch.setattr(newapi, 'check_in', check_in)
+	monkeypatch.setattr(newapi, 'probe', probe)
+	monkeypatch.setattr(newapi, 'last_checkin_at', last_checkin_at)
+	monkeypatch.setattr(newapi, 'checkin_status', checkin_status)
+	return calls, box
+
+
+@pytest.fixture
+def browser(monkeypatch):
+	"""Stub the browser hop and the balance reads around it."""
+	import panel.browser_login as browser_login
+
+	calls: dict = {}
+	balances = [1.0, 1.25]  # before, after
+
+	async def fake_login(*, base_url, provider, account_name, headless):
+		calls.update(base_url=base_url, provider=provider, account_name=account_name, headless=headless)
+		return browser_login.BrowserLogin('oauth-session', {'id': 4242, 'username': 'alice', 'quota': 1_000_000})
+
+	async def fake_balance(base_url, *, session=None, access_token=None, api_user=None, quota_per_unit=0.0):
+		return balances.pop(0) if balances else None
+
+	monkeypatch.setattr(browser_login, 'browser_login', fake_login)
+	monkeypatch.setattr(newapi, 'balance', fake_balance)
+	return calls, balances
+
+
+async def test_check_in_records_result_and_persists_new_session(service, store, stub):
+	calls, _ = stub
+	account = store.create(name='A', base_url='https://x.test', password='pw')
+
+	outcome = await service.check_in(account.id)
+
+	assert (outcome.success, outcome.delta) == (True, 0.25)
+	assert calls[0].base_url == 'https://x.test'
+	saved = store.get(account.id)
+	assert (saved.session, saved.username) == ('fresh', 'alice')
+	assert (saved.last_success, saved.last_checked_in, saved.last_quota) == (True, True, 1.25)
+
+
+async def test_balance_refresh_updates_only_the_saved_quota(service, store, stub, monkeypatch):
+	account = store.create(name='A', base_url='https://x.test')
+	store.record_result(account.id, success=True, checked_in=True, quota=1.5)
+	before = store.get(account.id)
+
+	async def read_balance(login, site):
+		assert login.base_url == account.base_url
+		assert site.backend == 'newapi'
+		return newapi.Outcome(True, after_quota=4.25)
+
+	monkeypatch.setattr(newapi, 'read_balance', read_balance)
+	result = await service.refresh_balance(account.id)
+
+	after = store.get(account.id)
+	assert result.success and result.balance == 4.25
+	assert after.last_quota == 4.25
+	assert (after.last_run_at, after.last_success, after.last_checked_in, after.failures) == (
+		before.last_run_at, before.last_success, before.last_checked_in, before.failures,
+	)
+
+
+async def test_balance_refresh_persists_password_login_tokens(service, store, stub, monkeypatch):
+	account = store.create(
+		name='TurboRouter', base_url='https://router.test', username='alice', password='pw',
+		access_token='expired-token',
+	)
+
+	async def read_balance(login, site):
+		assert (login.username, login.password, login.access_token) == ('alice', 'pw', 'expired-token')
+		return newapi.Outcome(
+			True, after_quota=5.25, session='', access_token='fresh-token', api_user='42',
+		)
+
+	monkeypatch.setattr(newapi, 'read_balance', read_balance)
+	result = await service.refresh_balance(account.id)
+
+	saved = store.get(account.id)
+	assert result.success and result.balance == 5.25
+	assert (saved.access_token, saved.session, saved.api_user, saved.last_quota) == (
+		'fresh-token', '', '42', 5.25,
+	)
+
+
+async def test_penguin_balance_refresh_uses_its_browser_adapter(service, store, stub, monkeypatch):
+	from panel import penguin
+
+	_, box = stub
+	box['site'] = penguin.site_info('https://go.penguin.ooo')
+	account = store.create(
+		name='penguin-demo', base_url='https://go.penguin.ooo',
+		username='penguin@example.test', password='private-pass',
+	)
+	calls = []
+
+	async def read_balance(saved_account):
+		calls.append(saved_account.id)
+		return newapi.Outcome(True, after_quota=23.5, api_user='penguin-user-7')
+
+	monkeypatch.setattr(penguin, 'read_balance', read_balance)
+	result = await service.refresh_balance(account.id)
+
+	assert result.success and result.balance == 23.5
+	assert calls == [account.id]
+	assert store.get(account.id).last_quota == 23.5
+	assert store.get(account.id).api_user == 'penguin-user-7'
+
+
+@pytest.mark.parametrize('backend', ['sub2api_unavailable', 'sub2api_jarvis'])
+async def test_sub2api_balance_refresh_uses_native_balance_adapter(service, store, stub, monkeypatch, backend):
+	from panel import sub2api
+
+	_, box = stub
+	box['site'] = newapi.SiteInfo(base_url='https://site.test', backend=backend)
+	account = store.create(name='Sub2API', base_url='https://site.test', access_token='saved-token')
+	used = []
+
+	async def read_balance(login):
+		used.append(login.access_token)
+		return newapi.Outcome(True, after_quota=7.25)
+
+	monkeypatch.setattr(sub2api, 'read_balance', read_balance)
+	result = await service.refresh_balance(account.id)
+
+	assert result.success and result.balance == 7.25
+	assert used == ['saved-token']
+	assert store.get(account.id).last_quota == 7.25
+
+
+async def test_jarvis_checkin_dispatch_persists_rotated_credentials(service, store, stub, monkeypatch):
+	from panel import sub2api_jarvis
+
+	_, box = stub
+	box['site'] = newapi.SiteInfo(
+		base_url='https://jarvisai.to', backend='sub2api_jarvis',
+		status_path='/perks/api/status', checkin_path='/perks/api/checkin',
+	)
+	account = store.create(
+		name='Jarvis', base_url='https://jarvisai.to', login_method='access_token',
+		access_token='old-access', session='old-refresh',
+	)
+	used = []
+	expected = newapi.Outcome(
+		True, checked_in=True, access_token='fresh-access', session='fresh-refresh', after_quota=800,
+	)
+
+	async def check_in(login):
+		used.append(login)
+		return expected
+
+	monkeypatch.setattr(sub2api_jarvis, 'check_in', check_in)
+	outcome = await service.check_in(account.id)
+	saved = store.get(account.id)
+
+	assert outcome == expected
+	assert len(used) == 1 and used[0].access_token == 'old-access'
+	assert (saved.access_token, saved.session, saved.last_quota) == (
+		'fresh-access', 'fresh-refresh', 800,
+	)
+
+
+@pytest.mark.parametrize('backend,dashboard,redeem_checkin', [
+	('sub2api_calendar', False, False),
+	('sub2api_dashboard', True, False),
+	('sub2api_redeem_checkin', False, True),
+])
+async def test_sub2api_alternate_dispatch(service, store, stub, monkeypatch, backend, dashboard, redeem_checkin):
+	from panel import sub2api_calendar
+
+	_, box = stub
+	box['site'] = newapi.SiteInfo(
+		base_url='https://site.test', backend=backend,
+		checkin_path=sub2api_calendar.DASHBOARD_PATH if dashboard else sub2api_calendar.CLAIM_PATH,
+		status_path=sub2api_calendar.DASHBOARD_PATH if dashboard else sub2api_calendar.STATUS_PATH,
+	)
+	account = store.create(name='Test account', base_url='https://site.test', username='email', password='pw')
+	expected = newapi.Outcome(True, checked_in=False)
+	used = []
+
+	async def check_in(login, *, dashboard=False, redeem_checkin=False):
+		used.append((login, dashboard, redeem_checkin))
+		return expected
+
+	monkeypatch.setattr(sub2api_calendar, 'check_in', check_in)
+	assert await service.check_in(account.id) == expected
+	assert len(used) == 1 and used[0][0].username == 'email'
+	assert used[0][1:] == (dashboard, redeem_checkin)
+
+
+def test_access_token_password_credentials_are_only_used_when_recovery_is_enabled(store, service):
+	account = store.create(
+		name='Xingchi', base_url='https://xingchi.test', login_method='access_token',
+		username='email', password='pass', access_token='access', session='refresh',
+	)
+
+	login = service._login(account)
+	assert login.username is None and login.password is None
+	assert login.auto_recover is False
+
+	store.update(account.id, auto_recover=True)
+	login = service._login(store.get(account.id))
+	assert (login.username, login.password, login.auto_recover) == ('email', 'pass', True)
+
+
+async def test_credential_verification_serializes_against_checkin(service, store, monkeypatch):
+	account = store.create(name='A', base_url='https://x.test', session='refresh')
+	entered = asyncio.Event()
+	finish = asyncio.Event()
+
+	async def verify(account_id, candidates=None):
+		entered.set()
+		await finish.wait()
+		return CredentialCheck(True)
+
+	monkeypatch.setattr(service, '_verify_credential', verify)
+	task = asyncio.create_task(service.verify_credential(account.id))
+	await entered.wait()
+
+	outcome = await service.check_in(account.id)
+	assert not outcome.success and '验证或恢复登录凭据' in outcome.error
+
+	finish.set()
+	assert (await task).ok
+
+
+async def test_announcement_refresh_serializes_credential_operations_and_preserves_user_edits(service, store, monkeypatch):
+	from panel import sub2api
+
+	account = store.create(
+		name='A', base_url='https://site.test', login_method='access_token',
+		access_token='old-access', session='old-refresh',
+	)
+	entered = asyncio.Event()
+	finish = asyncio.Event()
+
+	async def refresh(base_url, refresh_token):
+		assert (base_url, refresh_token) == ('https://site.test', 'old-refresh')
+		entered.set()
+		await finish.wait()
+		return {'access_token': 'rotated-access', 'refresh_token': 'rotated-refresh'}
+
+	monkeypatch.setattr(sub2api, '_refresh', refresh)
+	task = asyncio.create_task(service.refresh_sub2api_credentials(account))
+	await entered.wait()
+	try:
+		checkin = await service.check_in(account.id)
+		balance = await service.refresh_balance(account.id)
+		verification = await service.verify_credential(account.id)
+		repeated = await service.refresh_sub2api_credentials(account)
+		assert not checkin.success and '登录凭据' in checkin.error
+		assert not balance.success and '登录凭据' in balance.error
+		assert not verification.ok and '其他操作' in verification.reason
+		assert not repeated.ok and '其他操作' in repeated.reason
+		store.update(account.id, access_token='newly-pasted-access', session='newly-pasted-refresh')
+	finally:
+		finish.set()
+		result = await task
+
+	assert not result.ok and '已变更' in result.reason
+	saved = store.get(account.id)
+	assert (saved.access_token, saved.session) == ('newly-pasted-access', 'newly-pasted-refresh')
+	assert account.id not in service._credential_running
+
+
+async def test_checkin_does_not_overwrite_credentials_changed_during_refresh(service, store, stub, monkeypatch):
+	from panel import sub2api_calendar
+
+	_, box = stub
+	box['site'] = newapi.SiteInfo(
+		base_url='https://xingchi.test', backend='sub2api_calendar',
+		checkin_path=sub2api_calendar.CLAIM_PATH, status_path=sub2api_calendar.STATUS_PATH,
+	)
+	account = store.create(
+		name='Xingchi', base_url='https://xingchi.test', login_method='access_token',
+		access_token='old-access', session='old-refresh',
+	)
+	entered = asyncio.Event()
+	finish = asyncio.Event()
+
+	async def check_in(login, *, dashboard=False):
+		entered.set()
+		await finish.wait()
+		return newapi.Outcome(True, checked_in=True, access_token='rotated-access', session='rotated-refresh')
+
+	monkeypatch.setattr(sub2api_calendar, 'check_in', check_in)
+	task = asyncio.create_task(service.check_in(account.id))
+	await entered.wait()
+	store.update(account.id, access_token='manually-updated-access', session='manually-updated-refresh')
+	finish.set()
+
+	outcome = await task
+	saved = store.get(account.id)
+	assert not outcome.success and outcome.error
+	assert (saved.access_token, saved.session) == ('manually-updated-access', 'manually-updated-refresh')
+	assert saved.last_run_at is None
+
+
+async def test_rotated_sub2api_credentials_are_saved_even_when_checkin_fails(service, store, stub, monkeypatch):
+	from panel import sub2api_calendar
+
+	_, box = stub
+	box['site'] = newapi.SiteInfo(
+		base_url='https://xingchi.test', backend='sub2api_calendar',
+		checkin_path=sub2api_calendar.CLAIM_PATH, status_path=sub2api_calendar.STATUS_PATH,
+	)
+	account = store.create(
+		name='Xingchi', base_url='https://xingchi.test', login_method='access_token',
+		auto_recover=True, username='email', password='pass',
+		access_token='old-access', session='old-refresh',
+	)
+	seen = []
+
+	async def check_in(login, *, dashboard=False):
+		seen.append(login)
+		return newapi.Outcome(
+			False, error='后续签到状态暂未确认',
+			access_token='new-access', session='new-refresh',
+		)
+
+	monkeypatch.setattr(sub2api_calendar, 'check_in', check_in)
+	outcome = await service.check_in(account.id)
+
+	assert not outcome.success
+	assert seen[0].auto_recover and seen[0].username == 'email'
+	saved = store.get(account.id)
+	assert (saved.access_token, saved.session) == ('new-access', 'new-refresh')
+
+
+async def test_missing_refresh_token_from_new_login_clears_the_stale_value(service, store, stub, monkeypatch):
+	from panel import sub2api_calendar
+
+	_, box = stub
+	box['site'] = newapi.SiteInfo(
+		base_url='https://xingchi.test', backend='sub2api_calendar',
+		checkin_path=sub2api_calendar.CLAIM_PATH, status_path=sub2api_calendar.STATUS_PATH,
+	)
+	account = store.create(
+		name='Xingchi', base_url='https://xingchi.test', login_method='access_token',
+		auto_recover=True, username='email', password='pass',
+		access_token='old-access', session='spent-refresh',
+	)
+
+	async def check_in(login, *, dashboard=False):
+		return newapi.Outcome(False, error='status not confirmed', access_token='new-access', session='')
+
+	monkeypatch.setattr(sub2api_calendar, 'check_in', check_in)
+	await service.check_in(account.id)
+
+	saved = store.get(account.id)
+	assert saved.access_token == 'new-access'
+	assert saved.session == '' and not bool(saved.session)
+
+
+async def test_sub2api_custom_claim_dispatch(service, store, stub, monkeypatch):
+	from panel import sub2api_custom_claim
+
+	_, box = stub
+	box['site'] = newapi.SiteInfo(
+		base_url='https://openminds.one', backend='sub2api_custom_claim',
+		checkin_path='/claim/api/daily', status_path='/claim/api/status',
+	)
+	account = store.create(name='OpenMinds', base_url='https://openminds.one', username='email', password='pw')
+	result = newapi.Outcome(True, checked_in=True, before_quota=100, after_quota=300, awarded=200)
+	used = []
+
+	async def check_claim(login, status_path, claim_path):
+		used.append((login, status_path, claim_path))
+		return result
+
+	monkeypatch.setattr(sub2api_custom_claim, 'check_in', check_claim)
+	assert await service.check_in(account.id) == result
+	assert len(used) == 1
+	assert used[0][0].username == 'email'
+	assert used[0][1:] == ('/claim/api/status', '/claim/api/daily')
+
+
+async def test_openminds_full_balance_skip_is_persisted_as_success(service, store, stub, monkeypatch):
+	from panel import sub2api_custom_claim
+
+	_, box = stub
+	box['site'] = newapi.SiteInfo(
+		base_url='https://openminds.one', backend='sub2api_custom_claim',
+		checkin_path='/claim/api/daily', status_path='/claim/api/status',
+	)
+	account = store.create(name='OpenMinds', base_url='https://openminds.one', login_method='access_token', access_token='token')
+	expected = newapi.Outcome(
+		True, checked_in=False, before_quota=200, after_quota=200,
+		error='余额已满（$200.00/$200.00）', skip_reason='balance_full',
+	)
+
+	async def check_claim(login, status_path, claim_path):
+		return expected
+
+	monkeypatch.setattr(sub2api_custom_claim, 'check_in', check_claim)
+	outcome = await service.check_in(account.id)
+	saved = store.get(account.id)
+
+	assert outcome == expected
+	assert saved.last_success is True
+	assert saved.last_skip_reason == 'balance_full'
+	assert saved.failures == 0
+
+
+async def test_oneimg_uses_its_portal_adapter(service, store, stub, monkeypatch):
+	from panel import oneimg
+
+	_, box = stub
+	box['site'] = newapi.SiteInfo(
+		base_url='https://oneimg.test', backend='oneimg',
+		checkin_path=oneimg.CLAIM_PATH, status_path=oneimg.STATUS_PATH,
+	)
+	account = store.create(name='OneImg', base_url='https://oneimg.test', username='email', password='pw')
+	expected = newapi.Outcome(True, checked_in=True, after_quota=0.32, awarded=15)
+	used = []
+
+	async def check_in(login):
+		used.append(login)
+		return expected
+
+	monkeypatch.setattr(oneimg, 'check_in', check_in)
+	assert await service.check_in(account.id) == expected
+	assert len(used) == 1 and used[0].username == 'email' and used[0].password == 'pw'
+	assert store.get(account.id).last_quota == 0.32
+
+
+async def test_check_in_keeps_an_existing_username(service, store, stub):
+	account = store.create(name='A', base_url='https://x.test', username='mine', password='pw')
+	await service.check_in(account.id)
+	assert store.get(account.id).username == 'mine'
+
+
+async def test_check_in_survives_an_exploding_client(service, store, stub):
+	_, box = stub
+	box['outcome'] = RuntimeError('boom')
+	account = store.create(name='A', base_url='https://x.test', password='pw')
+
+	outcome = await service.check_in(account.id)
+
+	assert outcome.success is False and outcome.error == 'RuntimeError: boom'
+	assert store.get(account.id).last_error == 'RuntimeError: boom'
+
+
+async def test_check_in_rejects_unknown_and_urlless_accounts(service, store, stub):
+	blank = store.create(name='A', base_url='')
+	assert (await service.check_in(9999)).error == '账号 9999 不存在'
+	assert 'Base URL' in (await service.check_in(blank.id)).error
+
+
+async def test_check_in_many_runs_every_account(service, store, stub):
+	ids = [store.create(name=n, base_url='https://x.test', password='pw').id for n in 'ABC']
+
+	results = await service.check_in_many(ids)
+
+	assert set(results) == set(ids)
+	assert all(o.success for o in results.values())
+
+
+async def test_browser_fallback_logs_in_when_the_protocol_cannot(service, store, stub, browser):
+	"""OAuth-only account on a login_bonus site: the browser login *is* the check-in,
+	and the balance around it is the only signal that the bonus landed."""
+	_, box = stub
+	box['outcome'] = newapi.Outcome(False, error='该站点靠"重新登录"发放额度')
+	calls, _ = browser
+	account = store.create(name='A', base_url='https://x.test', login_method='github', session='old')
+
+	outcome = await service.check_in(account.id)
+
+	assert (outcome.success, outcome.checked_in, outcome.delta) == (True, True, 0.25)
+	assert calls == {
+		'base_url': 'https://x.test',
+		'provider': 'github',
+		'account_name': 'A',
+		'headless': True,
+	}
+	saved = store.get(account.id)
+	assert saved.session == 'oauth-session'
+	assert saved.api_user == '4242', 'the id the SPA sends is part of the session, not optional'
+	assert (saved.last_success, saved.last_quota) == (True, 1.25)
+
+
+async def test_browser_fallback_reports_no_gain_as_already_checked_in(service, store, stub, browser):
+	_, box = stub
+	box['outcome'] = newapi.Outcome(False, error='nope')
+	_, balances = browser
+	balances[:] = [1.25, 1.25]
+	account = store.create(name='A', base_url='https://x.test', login_method='linuxdo', session='old')
+
+	outcome = await service.check_in(account.id)
+
+	assert (outcome.success, outcome.checked_in, outcome.delta) == (True, False, 0.0)
+
+
+async def test_browser_fallback_still_posts_the_check_in_route(service, store, stub, browser):
+	"""On an endpoint site the login only gets us in — the check-in is still a POST."""
+	calls, box = stub
+	box['outcome'] = newapi.Outcome(False, error='凭据无效')
+	box['site'] = newapi.SiteInfo(base_url='https://x.test', checkin_path='/api/user/checkin')
+	account = store.create(name='A', base_url='https://x.test', login_method='github', session='old')
+
+	await service.check_in(account.id)
+
+	assert len(calls) == 2, 'protocol attempt, then a retry with the fresh session'
+	assert calls[1].session == 'oauth-session'
+
+
+async def test_no_browser_for_password_accounts(service, store, stub, browser):
+	_, box = stub
+	box['outcome'] = newapi.Outcome(False, error='密码错误')
+	calls, _ = browser
+	account = store.create(name='A', base_url='https://x.test', username='a', password='pw')
+
+	outcome = await service.check_in(account.id)
+
+	assert outcome.error == '密码错误' and calls == {}, 'a wrong password is not a browser problem'
+
+
+async def test_bootstrap_stores_the_minted_password(service, store, monkeypatch):
+	async def bootstrap_password(base_url, session, *, api_user=None, password=None):
+		assert (base_url, session) == ('https://x.test', 'sess')
+		return 'alice', 'minted'
+
+	monkeypatch.setattr(newapi, 'bootstrap_password', bootstrap_password)
+	account = store.create(name='A', base_url='https://x.test', login_method='linuxdo', session='sess')
+
+	assert await service.bootstrap(account.id) == 'alice'
+	saved = store.get(account.id)
+	assert (saved.username, saved.password, saved.has_password) == ('alice', 'minted', True)
+	assert saved.login_method == 'linuxdo', 'the account must remember which IdP to recover with'
+
+
+async def test_bootstrap_without_a_session_explains_what_to_do(service, store):
+	account = store.create(name='A', base_url='https://x.test')
+	with pytest.raises(RuntimeError, match='浏览器登录'):
+		await service.bootstrap(account.id)
+
+
+async def test_one_run_at_a_time_per_account(service, store, stub):
+	"""Two runs of one account would fight over its browser profile — and pressing
+	签到 while the scheduler is already on it used to just wait in silence."""
+	import asyncio
+
+	_, box = stub
+	account = store.create(name='A', base_url='https://x.test', username='a', password='pw')
+	started = asyncio.Event()
+	release = asyncio.Event()
+
+	async def slow_check_in(login, site=None):
+		started.set()
+		await release.wait()
+		return newapi.Outcome(True, True, 1.0, 1.25)
+
+	box['outcome'] = newapi.Outcome(True)
+	monkeypatch = pytest.MonkeyPatch()
+	monkeypatch.setattr(newapi, 'check_in', slow_check_in)
+	try:
+		first = asyncio.create_task(service.check_in(account.id))
+		await started.wait()
+		second = await service.check_in(account.id)
+		assert second.success is False and '正在签到' in second.error
+		assert store.get(account.id).last_error is None, 'the refusal must not overwrite the real state'
+		release.set()
+		assert (await first).success is True
+	finally:
+		monkeypatch.undo()
+
+	assert (await service.check_in(account.id)).success is True, 'and the lock is released afterwards'
+
+
+async def test_browser_fallback_falls_back_to_the_balance_the_browser_already_read(service, store, stub, browser):
+	"""A WAF in front of /api/user/self blocks the panel but not the SPA, whose
+	localStorage still holds the quota it rendered its own page with (ADR-0010)."""
+	_, box = stub
+	box['outcome'] = newapi.Outcome(False, error='凭据无效')
+	_, balances = browser
+	balances[:] = []  # every HTTP read answers None
+	account = store.create(name='A', base_url='https://x.test', login_method='github', session='old')
+
+	outcome = await service.check_in(account.id)
+
+	assert (outcome.success, outcome.after_quota) == (True, 2.0), '1_000_000 quota / 500_000 per unit'
+	assert store.get(account.id).last_quota == 2.0
+
+
+async def test_browser_fallback_reports_a_check_in_it_cannot_price(service, store, stub, browser, monkeypatch):
+	"""Under the WAF the login response is all we get, and its quota is 0 — a missing
+	number, not a zero balance. The check-in still happened, so say so and keep the
+	last balance we did read."""
+	import panel.browser_login as browser_login
+
+	_, box = stub
+	box['outcome'] = newapi.Outcome(False, error='凭据无效')
+	_, balances = browser
+	balances[:] = []  # every HTTP read answers None
+
+	async def login_without_a_quota(**_):
+		return browser_login.BrowserLogin('oauth-session', {'id': 4242, 'username': 'alice', 'quota': 0, 'checked_in': True})
+
+	monkeypatch.setattr(browser_login, 'browser_login', login_without_a_quota)
+	account = store.create(name='A', base_url='https://x.test', login_method='github', session='old')
+	store.record_result(account.id, success=True, quota=7.5)
+
+	outcome = await service.check_in(account.id)
+
+	assert (outcome.success, outcome.checked_in, outcome.after_quota) == (True, True, None)
+	assert store.get(account.id).last_quota == 7.5, 'an unknown balance must not blank the known one'
+
+
+async def test_the_quota_log_has_the_last_word(service, store, stub):
+	"""The site's own ledger outranks our read-back: the bonus can land while the
+	confirmation fails, and a login response's `checked_in` stays true all day."""
+	_, box = stub
+	account = store.create(name='A', base_url='https://x.test', username='a', password='pw')
+
+	box['outcome'] = newapi.Outcome(False, error='浏览器登录成功，但读不到余额')
+	box['checkin_log'] = time.time() + 1  # written during this very run
+	outcome = await service.check_in(account.id)
+	assert (outcome.success, outcome.checked_in, outcome.error) == (True, True, None), 'credited anyway'
+
+	box['outcome'] = newapi.Outcome(True, True)
+	box['checkin_log'] = window_start(store.get(account.id)) + 1  # today, but an earlier run got it
+	assert (await service.check_in(account.id)).checked_in is False, 'that is 今日已签到, not 签到成功'
+
+	box['outcome'] = newapi.Outcome(True, True)
+	box['checkin_log'] = window_start(store.get(account.id)) - 3600  # yesterday, and nothing since
+	outcome = await service.check_in(account.id)
+	assert outcome.success is False and '没有签到记录' in outcome.error, 'a claim the ledger denies'
+
+	box['checkin_log'] = None  # a fork whose log we cannot read keeps the attempt's word
+	box['outcome'] = newapi.Outcome(True, True)
+	assert (await service.check_in(account.id)).checked_in is True
+
+
+async def test_a_turnstile_gated_route_gets_a_token_after_the_login_too(service, store, stub, browser, monkeypatch):
+	"""Even after a browser login the token has to come from a fresh context: Cloudflare
+	will not render its widget for a profile that just went through an OAuth round trip."""
+	import panel.browser_login as browser_login
+
+	calls, box = stub
+	box['outcome'] = newapi.Outcome(False, error='Turnstile token 为空')
+	box['site'] = newapi.SiteInfo(
+		base_url='https://x.test',
+		checkin_path='/api/user/checkin',
+		turnstile=True,
+		turnstile_key='0xSITEKEY',
+	)
+
+	async def with_token(**kw):
+		return browser_login.BrowserLogin('oauth-session', {'id': 7})
+
+	minted = []
+
+	async def mint(**kw):
+		minted.append(kw['sitekey'])
+		return 'ts-token' if len(minted) > 1 else None  # the first attempt is refused
+
+	monkeypatch.setattr(browser_login, 'mint_turnstile', mint)
+	monkeypatch.setattr(browser_login, 'browser_login', with_token)
+	account = store.create(name='A', base_url='https://x.test', login_method='github', session='old')
+
+	await service.check_in(account.id)
+
+	assert minted == ['0xSITEKEY', '0xSITEKEY'], 'once before the login, once after'
+	assert calls[-1].turnstile == 'ts-token', 'the retry must carry it, or the site refuses again'
+
+
+async def test_no_turnstile_token_is_our_failure_to_report(service, store, stub, browser, monkeypatch):
+	"""Cloudflare does not always render for this browser. Reporting the site's own
+	`Turnstile token 为空` back would read like a panel bug, so say what happened."""
+	import panel.browser_login as browser_login
+
+	_, box = stub
+	box['outcome'] = newapi.Outcome(False, error='Turnstile token 为空')
+	box['site'] = newapi.SiteInfo(
+		base_url='https://x.test', checkin_path='/api/user/checkin', turnstile=True, turnstile_key='0xK'
+	)
+
+	async def no_token(**_):
+		return browser_login.BrowserLogin('oauth-session', {'id': 7})
+
+	async def no_mint(**_):
+		return None  # the mint-only path declines, so the login path is what runs
+
+	monkeypatch.setattr(browser_login, 'mint_turnstile', no_mint)
+	monkeypatch.setattr(browser_login, 'browser_login', no_token)
+	account = store.create(name='A', base_url='https://x.test', login_method='github', session='old')
+
+	outcome = await service.check_in(account.id)
+
+	assert outcome.success is False and 'Cloudflare 没给' in outcome.error
+	assert store.get(account.id).session == 'oauth-session', 'the login still counted'
+
+
+async def test_a_missing_turnstile_token_borrows_a_browser_for_that_alone(service, store, stub, monkeypatch):
+	"""The credential is fine — only the token is missing. Minting one costs a browser but
+	not a login, which is both faster and immune to the IdP wanting a human."""
+	import panel.browser_login as browser_login
+
+	calls, box = stub
+	box['site'] = newapi.SiteInfo(
+		base_url='https://x.test', checkin_path='/api/user/checkin', turnstile=True, turnstile_key='0xK'
+	)
+	attempts = []
+
+	async def check_in(login, site=None):
+		attempts.append(login)
+		if login.turnstile:
+			return newapi.Outcome(True, True, 1.0, 1.25, session='rotated-2')
+		return newapi.Outcome(False, error='Turnstile token 为空', session='rotated-1')
+
+	async def mint(**kw):
+		assert kw['sitekey'] == '0xK'
+		return 'fresh-token'
+
+	monkeypatch.setattr(newapi, 'check_in', check_in)
+	monkeypatch.setattr(browser_login, 'mint_turnstile', mint)
+	account = store.create(name='A', base_url='https://x.test', login_method='github', session='r0')
+
+	outcome = await service.check_in(account.id)
+
+	assert outcome.success is True and outcome.checked_in is True
+	assert attempts[1].turnstile == 'fresh-token'
+	assert attempts[1].session == 'rotated-1', 'the retry must use the token the first attempt rotated to'
+
+
+async def test_a_rotated_credential_survives_a_later_failure(service, store, stub, browser, monkeypatch):
+	"""A JWT fork's refresh token dies the moment it is used. If the run then fails and
+	we only store on the way out, the account is left holding the spent one — 凭据无效 on
+	every run after, until someone logs in by hand."""
+	import panel.browser_login as browser_login
+
+	_, box = stub
+	box['outcome'] = newapi.Outcome(False, error='凭据无效', session='rotated')
+
+	async def explode(**_):
+		raise RuntimeError('IdP wants a human')
+
+	monkeypatch.setattr(browser_login, 'browser_login', explode)
+	monkeypatch.setattr(browser_login, 'mint_turnstile', explode)
+	account = store.create(name='A', base_url='https://x.test', login_method='github', session='spent')
+
+	outcome = await service.check_in(account.id)
+
+	assert outcome.success is False
+	assert store.get(account.id).session == 'rotated', 'the live credential must outlive the failed run'
+
+
+async def test_a_waf_blocked_password_account_visits_in_a_browser(service, store, stub, monkeypatch):
+	"""relay8 answers even its login route with a WAF challenge, so a password
+	account gets a browser too — and the site's own ledger, not the login, says whether
+	the bonus landed."""
+	import panel.browser_login as browser_login
+
+	_, box = stub
+	box['outcome'] = newapi.Outcome(False, error='登录失败: HTTP 200 (非 JSON 响应)')
+	visits = []
+
+	async def visit(**kw):
+		visits.append(kw)
+		user = {'id': 216481, 'username': 'someone', 'quota': 87_500_000}
+		return browser_login.BrowserVisit(
+			before=None, after=user, session='sess', checkin_at=box['checkin_log']
+		)
+
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	account = store.create(
+		name='A', base_url='https://x.test', username='someone', password='pw', checkin_after='08:30'
+	)
+
+	box['checkin_log'] = 0.0  # a readable ledger that has never recorded a check-in
+	outcome = await service.check_in(account.id)
+	assert (outcome.success, outcome.checked_in) == (False, False)
+	assert '没有签到记录' in outcome.error, 'logging in is not collecting'
+	assert visits[0]['username'] == 'someone'
+
+	box['checkin_log'] = time.time() + 1  # ...and one that just recorded this run
+	outcome = await service.check_in(account.id)
+	assert (outcome.success, outcome.checked_in, outcome.after_quota) == (True, True, 175.0)
+
+
+async def test_the_visit_mechanism_needs_no_receipt(service, store, stub, monkeypatch):
+	"""relay8 runs its own check-in when an authenticated page loads and writes
+	nothing to the quota log, so an empty ledger is not evidence of failure — and there is
+	no protocol attempt to make first."""
+	import panel.browser_login as browser_login
+
+	calls, _ = stub
+	visited = []
+
+	async def visit(**kw):
+		visited.append(kw['base_url'])
+		return browser_login.BrowserVisit(
+			before=None, after={'id': 7, 'quota': 87_500_000}, session='sess', checkin_at=0.0
+		)  # ledger: nothing, ever
+
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	account = store.create(
+		name='A', base_url='https://x.test', username='a', password='pw',
+		mechanism='visit', checkin_after='08:30',
+	)
+
+	outcome = await service.check_in(account.id)
+
+	assert (outcome.success, outcome.checked_in, outcome.after_quota) == (True, None, 175.0)
+	assert outcome.error is None, 'a silent ledger is how this site works, not a failure'
+	assert calls == [], 'and nothing was POSTed or re-logged-in first'
+	assert visited == ['https://x.test']
+
+
+async def test_open_only_visit_opens_the_existing_profile_without_oauth_renewal(service, store, stub, monkeypatch):
+	monkeypatch.setenv('CHECKIN_OPEN_ONLY_HOSTS', 'relay16.example')
+	import panel.browser_login as browser_login
+
+	visits = []
+	async def visit(**kw):
+		visits.append(kw)
+		user = {'id': 23, 'quota': 87_500_000}
+		return browser_login.BrowserVisit(before=user, after=user, session='sess', checkin_at=time.time())
+
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	async def no_renewal(*_):
+		raise AssertionError('open-only mode must not renew through OAuth')
+	monkeypatch.setattr(service, '_renew_visit_session', no_renewal)
+	account = store.create(name='open_only', base_url='https://relay16.example', login_method='github', mechanism='visit', session='saved-session')
+
+	outcome = await service.check_in(account.id)
+
+	assert outcome.success is True
+	assert visits and visits[0]['open_only'] is True
+	assert visits[0]['stored_session'] == 'saved-session'
+
+
+async def test_a_declared_visit_still_posts_a_route_the_probe_can_see(service, store, stub, monkeypatch):
+	"""`visit` declares what probing cannot see — so a route it *can* see outranks it.
+
+	relay5 signs in from its own UI (which is why the owner picks 打开页面即签到)
+	and still registers `/api/user/checkin`. The browser is a dead end there: it is a JWT
+	fork, so the in-page reads need a Bearer token, and an OAuth account with no password
+	never reaches a logged-in state — while the protocol path handles it in three requests.
+	"""
+	import panel.browser_login as browser_login
+
+	calls, box = stub
+	box['site'] = newapi.SiteInfo(base_url='https://x.test', checkin_path='/api/user/checkin')
+	visited = []
+
+	async def visit(**kw):
+		visited.append(kw['base_url'])
+		raise AssertionError('the browser must not be used where a route answers')
+
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	account = store.create(
+		name='A', base_url='https://x.test', login_method='github', session='refresh-cookie',
+		mechanism='visit', checkin_after='00:01',
+	)
+
+	outcome = await service.check_in(account.id)
+
+	assert outcome.success and visited == []
+	assert [c.session for c in calls] == ['refresh-cookie'], 'the protocol path ran instead'
+
+
+async def test_a_visit_with_no_password_is_told_to_log_in_again(service, store, stub, monkeypatch):
+	"""An OAuth account gets here when the profile's site session has lapsed. Blaming a
+	password it never had sent the owner looking for a WAF that was not there."""
+	import panel.browser_login as browser_login
+
+	async def visit(**_):
+		return browser_login.BrowserVisit(before=None, after=None, session=None, checkin_at=None)
+
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	account = store.create(
+		name='A', base_url='https://x.test', login_method='github', mechanism='visit',
+		session='dead', checkin_after='00:01',
+	)
+
+	outcome = await service.check_in(account.id)
+
+	assert outcome.success is False
+	assert '浏览器登录' in outcome.error and '密码' not in outcome.error
+
+
+async def test_a_visit_cannot_claim_today_is_done_when_the_bonus_beat_the_measurement(
+	service, store, stub, monkeypatch
+):
+	"""The 假签到 report. On relay8 the SPA posts the check-in itself on mount, so
+	without holding that POST the bonus lands during the very page load that produces the
+	`before` reading: before == after on every run, forever, reported as 今日已签到 — a claim
+	nothing established. Unheld and unmoved is 'cannot say' (已重新登录)."""
+	import panel.browser_login as browser_login
+
+	collected = {'id': 216481, 'quota': 127_318_741, 'used_quota': 10_181_259}  # measured, $275 total
+
+	async def visit(**_):
+		return browser_login.BrowserVisit(  # both readings post-bonus, and no ledger
+			before=dict(collected), after=dict(collected), session='sess', checkin_at=None,
+			checkin_path='/api/user/sign_in', receipt={'success': True, 'message': ''},
+			held=False,  # the interception did not take: the page load already collected it
+		)
+
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	account = store.create(
+		name='visit-account', base_url='https://relay8', username='u', password='p',
+		mechanism='visit', checkin_after='08:30',
+	)
+
+	outcome = await service.check_in(account.id)
+
+	assert (outcome.success, outcome.after_quota) == (True, 254.64)
+	assert outcome.checked_in is None, 'an unmeasured bonus is not proof it already landed'
+	assert store.get(account.id).last_checked_in is None
+
+
+async def test_a_held_check_in_that_grants_nothing_really_is_already_done(service, store, stub, monkeypatch):
+	"""With the SPA's POST held back, `before` is genuinely pre-bonus — so nothing moving
+	across our own deliberate POST does mean today was already collected. That is the one
+	case where 今日已签到 is earned rather than assumed."""
+	import panel.browser_login as browser_login
+
+	collected = {'id': 216481, 'quota': 127_318_741, 'used_quota': 10_181_259}
+
+	async def visit(**_):
+		return browser_login.BrowserVisit(
+			before=dict(collected), after=dict(collected), session='sess', checkin_at=None,
+			checkin_path='/api/user/sign_in', receipt={'success': True, 'message': ''}, held=True,
+		)
+
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	account = store.create(
+		name='A', base_url='https://relay8', username='u', password='p',
+		mechanism='visit', checkin_after='08:30',
+	)
+
+	outcome = await service.check_in(account.id)
+
+	assert (outcome.success, outcome.checked_in) == (True, False), 'earned 今日已签到'
+
+
+async def test_a_visit_prices_the_bonus_across_the_deliberate_check_in(service, store, stub, monkeypatch):
+	"""And when the SPA's POST is held back, the balance across the deliberate one is a
+	real before/after — so the $25 daily bonus can finally be reported as 签到成功."""
+	import panel.browser_login as browser_login
+
+	after = {'id': 216481, 'quota': 127_318_741, 'used_quota': 10_181_259}
+	before = {**after, 'quota': after['quota'] - 25 * 500_000}
+
+	async def visit(**_):
+		return browser_login.BrowserVisit(
+			before=before, after=after, session='sess', checkin_at=None,
+			checkin_path='/api/user/sign_in', receipt={'success': True, 'message': ''}, held=True,
+		)
+
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	account = store.create(
+		name='A', base_url='https://relay8', username='u', password='p',
+		mechanism='visit', checkin_after='08:30',
+	)
+
+	outcome = await service.check_in(account.id)
+
+	assert (outcome.success, outcome.checked_in, outcome.delta) == (True, True, 25.0)
+
+
+async def test_a_visit_sees_a_bonus_that_was_spent_in_the_same_run(service, store, stub, monkeypatch):
+	"""quota+used_quota is what only a grant can raise: an account that collected $25 and
+	burned $25 on Claude in the same window has an unchanged balance and a $25 bigger
+	total. Comparing bare quota reported that perfectly good check-in as 已重新登录."""
+	import panel.browser_login as browser_login
+
+	before = {'id': 7, 'quota': 100 * 500_000, 'used_quota': 10 * 500_000}
+	after = {'id': 7, 'quota': 100 * 500_000, 'used_quota': 35 * 500_000}  # +$25 granted, $25 spent
+
+	async def visit(**_):
+		return browser_login.BrowserVisit(
+			before=before, after=after, session='sess', checkin_at=None, receipt={'success': True}
+		)
+
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	account = store.create(
+		name='A', base_url='https://relay8', username='u', password='p', mechanism='visit'
+	)
+
+	outcome = await service.check_in(account.id)
+
+	assert outcome.checked_in is True, 'the total grew by $25, so the bonus landed'
+	assert outcome.delta == 0.0, 'even though the balance itself did not move'
+
+
+async def test_a_visit_reports_a_route_that_refused(service, store, stub, monkeypatch):
+	"""The check-in route answering `success: false` is the one hard signal this site
+	gives. Reporting it as success would be the same lie in the other direction."""
+	import panel.browser_login as browser_login
+
+	user = {'id': 7, 'quota': 50 * 500_000, 'used_quota': 0}
+
+	async def visit(**_):
+		return browser_login.BrowserVisit(
+			before=dict(user), after=dict(user), session='sess', checkin_at=None,
+			checkin_path='/api/user/sign_in', receipt={'success': False, 'message': '用户已被封禁'},
+		)
+
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	account = store.create(
+		name='A', base_url='https://relay8', username='u', password='p', mechanism='visit'
+	)
+
+	outcome = await service.check_in(account.id)
+
+	assert outcome.success is False and '用户已被封禁' in outcome.error
+	assert store.get(account.id).last_quota == 50.0, 'the balance it did read is still worth keeping'
+
+
+async def test_a_status_route_outranks_the_quota_log(service, store, stub):
+	"""relay11 answers "did today's bonus land" directly. That is the site naming its
+	own day, so it settles the question — and it is checked *instead of* the quota log,
+	which on such a fork records nothing a check-in would match."""
+	_, box = stub
+	box['site'] = newapi.SiteInfo(
+		base_url='https://x.test',
+		checkin_path='/api/user/sota-agent-checkin',
+		status_path='/api/user/sota-agent-checkin',
+	)
+	box['checkin_log'] = 0.0  # a readable ledger that has never recorded a check-in...
+	box['status'] = newapi.CheckinStatus(today=True, awarded_today=100.0)
+	box['outcome'] = newapi.Outcome(False, error='读不到余额')
+	account = store.create(name='A', base_url='https://x.test', username='a', password='pw')
+
+	outcome = await service.check_in(account.id)
+
+	assert (outcome.success, outcome.error) == (True, None), '...loses to the site saying it landed'
+	assert outcome.awarded == 100.0, 'and the status route prices it'
+	assert store.get(account.id).last_success is True
+
+
+async def test_a_status_route_denying_today_fails_the_run(service, store, stub):
+	"""The same authority in the other direction: claiming success when the site says
+	nothing was collected is the 假签到 this whole layer exists to prevent."""
+	_, box = stub
+	box['site'] = newapi.SiteInfo(
+		base_url='https://x.test',
+		checkin_path='/api/user/sota-agent-checkin',
+		status_path='/api/user/sota-agent-checkin',
+	)
+	box['status'] = newapi.CheckinStatus(today=False)
+	box['outcome'] = newapi.Outcome(True, True, 1.0, 1.0)
+	account = store.create(name='A', base_url='https://x.test', username='a', password='pw')
+
+	outcome = await service.check_in(account.id)
+
+	assert outcome.success is False and '还没有签到记录' in outcome.error
+
+
+async def test_a_status_route_that_cannot_say_falls_back_to_the_quota_log(service, store, stub):
+	"""An all-None status is 'cannot say', not 'no' — so the ledger still gets its turn."""
+	_, box = stub
+	box['site'] = newapi.SiteInfo(
+		base_url='https://x.test',
+		checkin_path='/api/user/checkin',
+		status_path='/api/user/checkin',
+	)
+	box['status'] = newapi.CheckinStatus()  # the route answered nothing usable
+	box['checkin_log'] = time.time() + 1  # but the ledger recorded this very run
+	box['outcome'] = newapi.Outcome(False, error='读不到余额')
+	account = store.create(name='A', base_url='https://x.test', username='a', password='pw')
+
+	outcome = await service.check_in(account.id)
+
+	assert (outcome.success, outcome.checked_in) == (True, True), 'the ledger rescued it'
+
+
+async def test_a_site_without_a_status_route_never_asks_for_one(service, store, stub, monkeypatch):
+	"""Every existing site has no status route, and must not pay a request for it."""
+	_, box = stub
+	box['site'] = newapi.SiteInfo(base_url='https://x.test', checkin_path='/api/user/checkin')
+	asked = []
+
+	async def checkin_status(base_url, path, **_):
+		asked.append(path)
+		return newapi.CheckinStatus()
+
+	monkeypatch.setattr(newapi, 'checkin_status', checkin_status)
+	account = store.create(name='A', base_url='https://x.test', username='a', password='pw')
+
+	await service.check_in(account.id)
+
+	assert asked == [], 'no status_path means no status request'
+
+
+def _account(**kw) -> Account:
+	return Account(id=1, name='A', base_url='https://x.test', **kw)
+
+
+def test_scheduler_due_needs_credentials_and_a_url():
+	assert scheduler.due(_account(password='pw', username='alice')) is True
+	assert scheduler.due(_account(access_token='tok')) is True
+	assert scheduler.due(_account(session='s')) is True
+	assert scheduler.due(_account()) is False, 'nothing to authenticate with'
+	assert scheduler.due(_account(password='pw', username='alice', enabled=False)) is False
+	assert scheduler.due(Account(id=1, name='A', base_url='', session='s')) is False
+
+
+def test_scheduler_checks_an_unavailable_route_again_the_next_day():
+	now = datetime.now().astimezone().replace(hour=12, minute=0)
+	account = _account(session='session', last_checkin_unavailable=True, last_success=False,
+	                   last_run_at=now.replace(hour=1).isoformat())
+	assert not scheduler.due(account, now)
+	assert scheduler.due(account, now + timedelta(days=1))
+
+
+def test_scheduler_rechecks_a_closed_checkin_window_on_the_next_tick():
+	now = datetime.now().astimezone().replace(second=0, microsecond=0)
+	account = _account(
+		session='session', last_success=True, last_checked_in=False,
+		last_skip_reason='window_closed', last_run_at=now.isoformat(),
+	)
+	assert not scheduler.due(account, now + timedelta(seconds=scheduler.TICK_S - 1))
+	assert scheduler.due(account, now + timedelta(seconds=scheduler.TICK_S))
+
+
+def test_scheduler_due_is_once_per_window_and_backs_off_on_failure():
+	yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+	now = datetime.now(timezone.utc)
+
+	done = dict(session='s', last_success=True, last_run_at=now.isoformat())
+
+	assert scheduler.due(_account(**done)) is False, 'collected already: leave it alone'
+	assert scheduler.due(_account(**{**done, 'last_run_at': yesterday})) is True, 'a new day'
+	assert scheduler.due(_account(session='s', last_success=True, last_run_at='not-a-date')) is True
+
+	# A failure is retried, but not on every tick: 15min, then 30min, 1h, 2h.
+	# 本机: 闸门用「今天 checkin_after 那个时刻」且不回滚，所以把 checkin_after 设成
+	# 一分钟前（已过闸门），退避才真正起作用。
+	past = (datetime.now().astimezone() - timedelta(minutes=1)).strftime('%H:%M')
+	failing = dict(session='s', last_success=False, checkin_after=past)
+
+	assert scheduler.due(_account(**failing, failures=1, last_run_at=now.isoformat())) is False
+	assert scheduler.due(
+		_account(**failing, failures=1, last_run_at=(now - timedelta(minutes=16)).isoformat())
+	) is True
+	assert scheduler.due(
+		_account(**failing, failures=4, last_run_at=(now - timedelta(minutes=119)).isoformat())
+	) is False, 'four failures in a row means the next look is hours away'
+	assert scheduler.due(
+		_account(**failing, failures=4, last_run_at=(now - timedelta(hours=2, seconds=1)).isoformat())
+	) is True
+	assert [scheduler.backoff_s(failures) for failures in range(1, 6)] == [
+		15 * 60, 30 * 60, 60 * 60, 2 * 60 * 60, 2 * 60 * 60,
+	]
+	assert scheduler.backoff_s(9) == scheduler.MAX_BACKOFF_S, 'and it stops widening at the cap'
+
+
+def test_a_site_whose_day_starts_at_0830_does_not_churn_all_night():
+	"""relay8 opens its bonus at 08:30 —— 这是「什么时候可以动手」，不是「哪一天」。
+
+	本机 语义（实测 relay18 后修正）：
+	  * 凌晨 02:00 不许动手（用户设的 08:30 必须挡住），但
+	  * 昨天 09:00 的成功记录仍算「昨天」，所以今天 09:00 前它是待签，不是「今天已签」。
+	上游把两者混成一个回滚窗口，结果面板每天凌晨抢跑、抢完又判「今天没记录」整天报失败。
+	"""
+	noon = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
+	late = _account(session='s', checkin_after='08:30')
+
+	# 窗口语义本身保留给兼容：08:30 之前算「昨天的窗口」。
+	assert window_start(late, noon) == noon.replace(hour=8, minute=30).timestamp()
+	assert window_start(late, noon.replace(hour=2)) == (
+		noon.replace(hour=8, minute=30) - timedelta(days=1)
+	).timestamp(), 'before it opens, the upstream window is yesterday morning'
+	assert window_start(_account(session='s'), noon) == noon.replace(hour=0).timestamp(), 'default is midnight'
+	assert window_start(_account(session='s', checkin_after='nonsense'), noon) == noon.replace(hour=0).timestamp()
+
+	# 闸门：今天 08:30 之前一律不动手（这就是用户设置生效的地方）。
+	assert attempt_gate(late, noon) == noon.replace(hour=8, minute=30).timestamp()
+	assert attempt_gate(_account(session='s'), noon) == noon.replace(hour=0).timestamp()
+
+	two_am = noon.replace(hour=2, minute=0)
+	yesterday_ok = (noon - timedelta(days=1)).replace(hour=9, minute=0).isoformat()
+	assert scheduler.due(
+		_account(session='s', checkin_after='08:30', last_success=True, last_run_at=yesterday_ok),
+		two_am,
+	) is False, '凌晨还没到启动时刻，不许抢跑'
+
+	# 昨天成功过、今天过了闸门：待签。
+	assert scheduler.due(
+		_account(session='s', checkin_after='08:30', last_success=True, last_run_at=yesterday_ok),
+		noon,
+	) is True
+
+	# 今天 0 点后成功过：收工。
+	today_ok = noon.replace(hour=9, minute=0).isoformat()
+	assert scheduler.due(
+		_account(session='s', checkin_after='08:30', last_success=True, last_run_at=today_ok),
+		noon,
+	) is False
+
+
+@pytest.fixture
+def auth(monkeypatch):
+	"""Stub the two calls a credential check makes: authenticate, and the JWT exchange."""
+	box = {
+		'user': {'id': 4242, 'username': 'alice', 'quota': 1_000_000},
+		'reason': None,
+		'refresh': ('token-1', 'rotated-cookie', {}),  # (access token, rotated cookie, user)
+	}
+	seen: dict = {}
+
+	async def authenticate(base_url, *, session=None, access_token=None, api_user=None):
+		seen.update(session=session, access_token=access_token, api_user=api_user)
+		return box['user'], box['reason']
+
+	async def refresh_access(base_url, refresh):
+		seen['spent'] = refresh
+		return box['refresh']
+
+	monkeypatch.setattr(newapi, 'authenticate', authenticate)
+	monkeypatch.setattr(newapi, 'refresh_access', refresh_access)
+	return box, seen
+
+
+async def test_verifying_a_paste_stores_the_id_the_site_wants_back(store, service, stub, auth):
+	"""`api_user` arrives in the response that proves the credential works, so nobody
+	should have to read it out of their own localStorage."""
+	_, seen = auth
+	account = store.create(name='A', base_url='https://x.test', login_method='session', session='pasted')
+
+	check = await service.verify_credential(account.id)
+
+	assert (check.ok, check.kind, check.api_user, check.username) == (True, 'session', '4242', 'alice')
+	assert check.quota == 2.0
+	assert seen['session'] == 'pasted'
+	assert store.get(account.id).api_user == '4242'
+
+
+async def test_a_refresh_cookie_is_picked_over_a_session_and_its_replacement_stored(store, service, stub, auth):
+	"""The exchange spends the cookie, so the rotated value has to land in the database in
+	the same breath — not on the way out."""
+	box, seen = auth
+	_, sbox = stub
+	sbox['site'] = newapi.SiteInfo(base_url='https://x.test', refresh_path='/api/user/auth/refresh')
+	account = store.create(name='A', base_url='https://x.test', login_method='session')
+	candidates = [
+		newapi.PastedCredential('site-session', 'session'),
+		newapi.PastedCredential('refresh-cookie', newapi.REFRESH_COOKIE),
+	]
+
+	check = await service.verify_credential(account.id, candidates)
+
+	assert (check.ok, check.kind) == (True, newapi.REFRESH_COOKIE), 'the probe, not the paste, picks'
+	assert seen['spent'] == 'refresh-cookie'
+	assert seen['access_token'] == 'Bearer token-1'
+	assert store.get(account.id).session == 'rotated-cookie'
+
+
+async def test_a_dead_refresh_cookie_still_leaves_the_rotation_stored(store, service, stub, auth):
+	box, _ = auth
+	_, sbox = stub
+	sbox['site'] = newapi.SiteInfo(base_url='https://x.test', refresh_path='/api/user/auth/refresh')
+	box['refresh'] = (None, 'rotated-anyway', {})
+	account = store.create(name='A', base_url='https://x.test', login_method='session', session='refresh-cookie')
+
+	check = await service.verify_credential(
+		account.id, [newapi.PastedCredential('refresh-cookie', newapi.REFRESH_COOKIE)]
+	)
+
+	assert check.ok is False and '换不到访问令牌' in check.reason
+	assert store.get(account.id).session == 'rotated-anyway', 'a failed check must not leave a spent cookie'
+
+
+async def test_a_missing_api_user_is_reported_as_itself_not_as_a_bad_credential(store, service, stub, auth):
+	"""A fork that validates `new-api-user` 401s a perfectly live session. Saying 凭据无效
+	would send someone off to re-export a cookie that was never the problem."""
+	box, _ = auth
+	box['user'], box['reason'] = None, 'New-Api-User header not provided'
+	account = store.create(name='A', base_url='https://x.test', login_method='session', session='live')
+
+	check = await service.verify_credential(account.id)
+
+	assert (check.ok, check.needs_api_user) == (False, True)
+	assert 'API User' in check.reason and '凭据本身没问题' in check.reason
+
+
+async def test_a_credential_that_authenticates_nothing_says_so(store, service, stub, auth):
+	box, _ = auth
+	box['user'], box['reason'] = None, '无权进行此操作，未登录且未提供 access token'
+	account = store.create(name='A', base_url='https://x.test', login_method='session', session='stale')
+
+	check = await service.verify_credential(account.id)
+
+	assert (check.ok, check.needs_api_user) == (False, False)
+	assert '登录不了' in check.reason and '未登录' in check.reason
+
+
+async def test_an_unreachable_site_does_not_report_a_bad_credential(store, service, stub, auth, monkeypatch):
+	"""A probe that failed says nothing about the paste, and ADR-0010 says a WAF can be the
+	one refusing. Blaming the credential would be evidence-free."""
+	account = store.create(name='A', base_url='https://x.test', login_method='session', session='pasted')
+
+	async def boom(base_url):
+		raise RuntimeError('WAF challenge')
+
+	monkeypatch.setattr(newapi, 'probe', boom)
+
+	check = await service.verify_credential(account.id)
+
+	assert check.ok is False and '无法访问站点' in check.reason and 'WAF' in check.reason
+	assert store.get(account.id).session == 'pasted', 'the account is saved either way'
+
+
+async def test_verifying_without_any_credential_is_refused_not_attempted(store, service, stub, auth):
+	account = store.create(name='A', base_url='https://x.test', login_method='session')
+
+	check = await service.verify_credential(account.id)
+
+	assert check.ok is False and '没有存任何会话凭据' in check.reason
+
+
+async def test_scheduler_run_once_only_touches_due_accounts(store, service, stub, capsys):
+	calls, _ = stub
+	store.create(name='ready', base_url='https://x.test', username='a', password='pw')
+	store.create(name='no-creds', base_url='https://x.test')
+	store.create(name='disabled', base_url='https://x.test', password='pw', username='a', enabled=False)
+
+	results = await scheduler.run_once(store, service)
+
+	assert len(results) == 1 and len(calls) == 1
+	assert 'OK' in capsys.readouterr().out
+	assert await scheduler.run_once(store, service) == {}, 'already done today'
+
+
+async def test_an_access_token_is_verified_as_a_header_not_a_cookie(store, service, stub, auth):
+	"""The credential a headless deployment reaches for first, and the one that used to be
+	saved unverified: it arrives in its own field, so `_pasted` never saw it."""
+	_, seen = auth
+	account = store.create(
+		name='A', base_url='https://x.test', login_method='access_token', access_token='sk-real'
+	)
+
+	check = await service.verify_credential(account.id)
+
+	assert (check.ok, check.kind) == (True, 'access_token')
+	assert seen['access_token'] == 'sk-real', 'sent bare in the header, not as a cookie'
+	assert seen['session'] is None
+	assert store.get(account.id).api_user == '4242'
+
+
+async def test_a_stale_session_is_not_verified_in_place_of_the_token(store, service, stub, auth):
+	"""Switching an account to a token leaves the old session in its column. Checking that
+	instead would report a dead cookie as this account's verdict."""
+	_, seen = auth
+	account = store.create(
+		name='A',
+		base_url='https://x.test',
+		login_method='access_token',
+		access_token='sk-real',
+		session='left-over-from-before',
+	)
+
+	check = await service.verify_credential(account.id)
+
+	assert (check.ok, check.kind) == (True, 'access_token')
+	assert seen['access_token'] == 'sk-real'
+	assert seen['session'] is None, 'the declared login method decides, not a non-empty column'
+
+
+async def test_a_sub2api_access_token_account_uses_and_persists_its_refresh_token(
+	store, service, stub, monkeypatch
+):
+	from panel import sub2api_calendar
+
+	_, sbox = stub
+	sbox['site'] = newapi.SiteInfo(base_url='https://luna.test', backend='sub2api_dashboard')
+	account = store.create(
+		name='Luna', base_url='https://luna.test', login_method='access_token',
+		access_token='expired-access', session='refresh-v1',
+	)
+	seen = []
+
+	async def read_balance(login):
+		seen.append(login)
+		return newapi.Outcome(True, after_quota=12.5, access_token='fresh-access', session='refresh-v2')
+
+	monkeypatch.setattr(sub2api_calendar, 'read_balance', read_balance)
+	check = await service.verify_credential(account.id)
+
+	assert check.ok and check.quota == 12.5
+	assert seen[0].access_token == 'expired-access' and seen[0].session == 'refresh-v1'
+	saved = store.get(account.id)
+	assert saved.access_token == 'fresh-access' and saved.session == 'refresh-v2'
+
+
+async def test_a_newapi_access_token_falls_back_to_its_refresh_cookie(
+	store, service, stub, monkeypatch
+):
+	_, sbox = stub
+	sbox['site'] = newapi.SiteInfo(base_url='https://xingchi.test', refresh_path='/api/user/auth/refresh')
+	account = store.create(
+		name='Xingchi', base_url='https://xingchi.test', login_method='access_token',
+		access_token='expired-access', session='refresh-v1',
+	)
+	auth_calls = []
+
+	async def authenticate(base_url, *, session=None, access_token=None, api_user=None):
+		auth_calls.append(access_token)
+		if access_token == 'expired-access':
+			return None, 'access token 无效'
+		assert access_token == 'Bearer fresh-access'
+		return {'id': 4242, 'username': 'alice', 'quota': 1_000_000}, None
+
+	async def refresh_access(base_url, refresh):
+		assert refresh == 'refresh-v1'
+		return 'fresh-access', 'refresh-v2', {}
+
+	monkeypatch.setattr(newapi, 'authenticate', authenticate)
+	monkeypatch.setattr(newapi, 'refresh_access', refresh_access)
+	check = await service.verify_credential(account.id)
+
+	assert check.ok and check.kind == 'access_token'
+	assert auth_calls == ['expired-access', 'Bearer fresh-access']
+	saved = store.get(account.id)
+	assert saved.access_token == 'fresh-access' and saved.session == 'refresh-v2'
+
+
+async def test_a_newapi_refresh_rotation_is_saved_even_when_it_returns_no_access_token(
+	store, service, stub, monkeypatch
+):
+	_, sbox = stub
+	sbox['site'] = newapi.SiteInfo(base_url='https://xingchi.test', refresh_path='/api/user/auth/refresh')
+	account = store.create(
+		name='Xingchi', base_url='https://xingchi.test', login_method='access_token',
+		access_token='expired-access', session='refresh-v1',
+	)
+
+	async def authenticate(*args, **kwargs):
+		return None, 'access token 无效'
+
+	async def refresh_access(base_url, refresh):
+		return None, 'refresh-v2', {}
+
+	monkeypatch.setattr(newapi, 'authenticate', authenticate)
+	monkeypatch.setattr(newapi, 'refresh_access', refresh_access)
+	check = await service.verify_credential(account.id)
+
+	assert not check.ok and '刷新 Cookie' in check.reason
+	assert store.get(account.id).session == 'refresh-v2'
+
+
+async def test_an_access_token_account_with_no_token_says_so(store, service, stub, auth):
+	account = store.create(name='A', base_url='https://x.test', login_method='access_token')
+
+	check = await service.verify_credential(account.id)
+
+	assert check.ok is False
+	assert check.kind == 'access_token'
+	assert '访问令牌' in check.reason
+
+
+async def test_a_stale_pasted_token_does_not_block_its_own_browser_fallback(
+	service, store, stub, browser, monkeypatch
+):
+	"""An OAuth account may now hold a site token *beside* its IdP login, so the token can
+	be the thing that died. `_client` sends both credentials at once and New API answers a
+	rejected `Authorization` header rather than falling back to the cookie (measured on
+	relay14: 200 + `access token 无效`), so carrying the dead token into the retry
+	would make the browser hop fail on the credential it just replaced."""
+	calls, box = stub
+	box['site'] = newapi.SiteInfo(base_url='https://x.test', checkin_path='/api/user/checkin')
+	outcomes = [
+		newapi.Outcome(False, error='access token 无效'),  # the pasted token has expired
+		newapi.Outcome(True, True, 1.0, 1.25, session='oauth-session'),  # the browser's session works
+	]
+
+	async def check_in(login, site=None):
+		calls.append(login)
+		return outcomes.pop(0) if outcomes else newapi.Outcome(False, error='unexpected third attempt')
+
+	monkeypatch.setattr(newapi, 'check_in', check_in)
+	account = store.create(
+		name='A', base_url='https://x.test', login_method='github', access_token='sk-expired'
+	)
+
+	outcome = await service.check_in(account.id)
+
+	assert outcome.success is True
+	assert len(calls) == 2, 'the HTTP attempt, then the retry after the browser hop'
+	assert calls[0].access_token == 'sk-expired', 'the paste is what gets tried first'
+	assert calls[1].access_token is None, 'the dead token must not ride along with the fresh session'
+	assert calls[1].session == 'oauth-session'
+
+
+@pytest.mark.parametrize('hour, expected', [(1, True), (-1, False)])
+async def test_browser_ledger_uses_calendar_day_not_attempt_gate(service, store, monkeypatch, hour, expected):
+	import panel.browser_login as browser_login
+	import panel.service as service_module
+
+	midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+	monkeypatch.setattr(service_module.time, 'time', lambda: midnight + 12 * 3600)
+	monkeypatch.setattr(service_module, '_today_start', lambda: midnight)
+	async def visit(**_):
+		user = {'id': 7, 'quota': 1_000_000}
+		return browser_login.BrowserVisit(before=user, after=user, session='live', checkin_at=midnight + hour * 3600)
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	account = store.create(name='calendar', base_url='https://x.test', mechanism='login_bonus', checkin_after='09:10')
+	outcome = await service._browser_visit(account, newapi.SiteInfo(base_url=account.base_url))
+	assert outcome.success is expected
+	assert outcome.checked_in is False
+
+
+async def test_browser_fallback_preserves_new_body_token_and_persists_it(service, store, stub, browser, monkeypatch):
+	from types import SimpleNamespace
+	import panel.browser_login as browser_login
+
+	calls, box = stub
+	box['site'] = newapi.SiteInfo(base_url='https://x.test', checkin_path='/api/user/checkin')
+	async def login(**_):
+		return SimpleNamespace(credential='', user={'id': 4242}, access_token='Bearer new-body-token')
+	async def check_in(login, site=None):
+		calls.append(login)
+		if len(calls) == 1:
+			return newapi.Outcome(False, error='凭据无效')
+		return newapi.Outcome(bool(login.access_token), access_token=login.access_token)
+	monkeypatch.setattr(browser_login, 'browser_login', login)
+	monkeypatch.setattr(newapi, 'check_in', check_in)
+	account = store.create(name='body-only', base_url='https://x.test', login_method='github', access_token='expired')
+	outcome = await service.check_in(account.id)
+	assert calls[1].access_token == 'Bearer new-body-token'
+	assert outcome.success
+	assert store.get(account.id).access_token == 'Bearer new-body-token'
+
+
+async def test_successful_http_token_rotation_is_persisted(service, store, stub):
+	_, box = stub
+	box['outcome'] = newapi.Outcome(True, access_token='Bearer rotated-body-token')
+	account = store.create(name='persist', base_url='https://x.test', access_token='old')
+	await service.check_in(account.id)
+	assert store.get(account.id).access_token == 'Bearer rotated-body-token'
+
+
+@pytest.mark.parametrize('paste', [None, 'bare-refresh-value'])
+async def test_refresh_fork_verifies_unlabelled_cookie_as_refresh(service, store, stub, auth, paste):
+	_, box = stub
+	box['site'] = newapi.SiteInfo(base_url='https://x.test', refresh_path=newapi.REFRESH_PATH)
+	_, seen = auth
+	account = store.create(name='bare', base_url='https://x.test', login_method='session', session='bare-refresh-value')
+	candidates = newapi.credentials_from_paste(paste) if paste else None
+	check = await service.verify_credential(account.id, candidates)
+	assert check.ok and check.kind == newapi.REFRESH_COOKIE
+	assert seen['spent'] == 'bare-refresh-value'
+	assert seen['access_token'] == 'Bearer token-1'
+	assert store.get(account.id).session == 'rotated-cookie'
+
+
+@pytest.mark.parametrize('backend', ['vyce', 'sub2api'])
+async def test_native_attempt_uses_the_probed_backend(service, store, monkeypatch, backend):
+	from unittest.mock import AsyncMock
+	from panel import sub2api, vyce
+
+	account = store.create(name='test', base_url='https://native.test', session='native-session')
+	site = newapi.SiteInfo(base_url=account.base_url, backend=backend)
+	expected = newapi.Outcome(True, checked_in=False)
+	probe = AsyncMock(return_value=site)
+	check_in = AsyncMock(return_value=expected)
+	monkeypatch.setattr(newapi, 'probe', probe)
+	monkeypatch.setattr(vyce, 'looks_like_vyce', AsyncMock(side_effect=AssertionError('duplicate probe')))
+	monkeypatch.setattr(sub2api, 'looks_like_sub2api', AsyncMock(side_effect=AssertionError('duplicate probe')))
+	monkeypatch.setattr(vyce if backend == 'vyce' else sub2api, 'check_in', check_in)
+
+	assert await service._attempt(account) == (expected, site)
+	probe.assert_awaited_once_with(account.base_url)
+	check_in.assert_awaited_once_with(service._login(account))
+
+
+@pytest.mark.parametrize('backend,path', [
+	('vyce', '/user/daily-reward'),
+	('sub2api', '/api/v1/check-in/status'),
+	('sub2api_jarvis', '/perks/api/status'),
+])
+async def test_native_adapters_never_use_newapi_reconciliation(service, store, monkeypatch, backend, path):
+	from types import SimpleNamespace
+	account = store.create(name=backend, base_url='https://x.test', session='native-session')
+	async def forbidden(*args, **kwargs):
+		raise AssertionError('New API status and quota log cannot interpret native adapter receipts')
+	monkeypatch.setattr(newapi, 'checkin_status', forbidden)
+	monkeypatch.setattr(newapi, 'last_checkin_at', forbidden)
+	outcome = newapi.Outcome(True, checked_in=False)
+	await service._reconcile(account, outcome, time.time(), newapi.SiteInfo(base_url=account.base_url, backend=backend, status_path=path))
+	assert outcome.success and outcome.checked_in is False
+
+
+async def test_body_token_login_bonus_reads_balance_without_second_refresh(service, store, monkeypatch):
+	from types import SimpleNamespace
+	import panel.browser_login as browser_login
+	async def login(**_):
+		return SimpleNamespace(credential='new-refresh', user={'id': 42}, access_token='Bearer current')
+	seen = []
+	async def balance(*_, **kwargs):
+		seen.append(kwargs)
+		return 3.0 if kwargs.get('access_token') == 'Bearer current' else 1.0
+	async def no_refresh(*_):
+		raise AssertionError('already have the token won by this browser hop')
+	monkeypatch.setattr(browser_login, 'browser_login', login)
+	monkeypatch.setattr(newapi, 'balance', balance)
+	monkeypatch.setattr(newapi, 'refresh_access', no_refresh)
+	account = store.create(name='bonus', base_url='https://x.test', login_method='github')
+	outcome = await service._browser_check_in(account, newapi.SiteInfo(base_url=account.base_url, refresh_path=newapi.REFRESH_PATH))
+	assert outcome.success and outcome.after_quota == 3.0
+	assert outcome.access_token == 'Bearer current'
+	assert seen[-1]['access_token'] == 'Bearer current'
+
+
+async def test_visit_renewal_accepts_body_only_token(service, store, monkeypatch):
+	from types import SimpleNamespace
+	import panel.browser_login as browser_login
+	async def login(**_):
+		return SimpleNamespace(credential='', user={'id': 42}, access_token='Bearer current')
+	monkeypatch.setattr(browser_login, 'browser_login', login)
+	account = store.create(name='renew', base_url='https://x.test', login_method='github', session='old')
+	assert await service._renew_visit_session(account)
+	assert store.get(account.id).access_token == 'Bearer current'
+	assert not store.get(account.id).session
+
+
+async def test_manual_idp_verification_saves_body_token(service, store, monkeypatch):
+	from types import SimpleNamespace
+	import panel.browser_login as browser_login
+	async def inject(*args, **kwargs):
+		return SimpleNamespace(credential='', api_user=42, access_token='Bearer current')
+	monkeypatch.setattr(browser_login, 'inject_idp_cookies', inject)
+	account = store.create(name='manual', base_url='https://x.test', login_method='github', session='old')
+	await service.inject_idp_cookies(account.id, '[]')
+	assert store.get(account.id).access_token == 'Bearer current'
+	assert not store.get(account.id).session
+
+
+# --- deleting an account, and the profile that outlived it ----------------------------------
+
+
+def _profile(root, provider, name):
+	d = root / provider / name
+	(d / 'Default').mkdir(parents=True)
+	(d / 'Default' / 'Cookies').write_bytes(b'an IdP session')
+	return d
+
+
+def test_deleting_an_account_takes_its_profile_by_default(service, store, tmp_path, monkeypatch):
+	"""What the delete button used to leave behind. The profile holds the *IdP* session — the
+	whole github.com login — so an account deleted from the database left its credential on
+	disk with nothing on any screen naming the directory."""
+	monkeypatch.setenv('CHECKIN_BROWSER_PROFILE_DIR', str(tmp_path))
+	prof = _profile(tmp_path, 'github', 'gone')
+	account_id = store.create(name='gone', base_url='https://x.test', login_method='github').id
+
+	assert service.delete(account_id) is True
+	assert store.get(account_id) is None
+	assert not prof.exists(), 'the IdP session must not outlive the account'
+
+
+def test_keeping_a_profile_is_possible_and_says_so(service, store, tmp_path, monkeypatch):
+	monkeypatch.setenv('CHECKIN_BROWSER_PROFILE_DIR', str(tmp_path))
+	prof = _profile(tmp_path, 'github', 'kept')
+	account_id = store.create(name='kept', base_url='https://x.test', login_method='github').id
+
+	assert service.delete(account_id, forget_profile=False) is False
+	assert store.get(account_id) is None
+	assert prof.exists(), 'asked to keep it, so it stays'
+
+
+def test_the_row_goes_even_if_the_profile_cannot(service, store, tmp_path, monkeypatch):
+	"""Windows keeps files open. If removing the directory raises, the account must already be
+	gone — the alternative is a row that survives its own deletion because a browser had a
+	lock on a cache file."""
+	monkeypatch.setenv('CHECKIN_BROWSER_PROFILE_DIR', str(tmp_path))
+	_profile(tmp_path, 'github', 'locked')
+	account_id = store.create(name='locked', base_url='https://x.test', login_method='github').id
+
+	import panel.browser_login as bl
+
+	def boom(*_a, **_kw):
+		raise OSError('being used by another process')
+
+	monkeypatch.setattr(bl, 'forget_profile', boom)
+	with pytest.raises(OSError):
+		service.delete(account_id)
+	assert store.get(account_id) is None, 'the row goes first, so this cannot half-delete'
+
+
+def test_orphans_are_the_profiles_no_account_claims(service, store, tmp_path, monkeypatch):
+	monkeypatch.setenv('CHECKIN_BROWSER_PROFILE_DIR', str(tmp_path))
+	_profile(tmp_path, 'github', 'live')
+	_profile(tmp_path, 'github', 'orphan')
+	_profile(tmp_path, 'linuxdo', 'renamed-away')
+	store.create(name='live', base_url='https://x.test', login_method='github')
+
+	keys = {o.key for o in service.orphan_profiles()}
+
+	assert keys == {'github/orphan', 'linuxdo/renamed-away'}
+	assert all(o.bytes > 0 for o in service.orphan_profiles()), 'the size is what makes it worth clearing'
+
+
+def test_a_name_that_sanitises_to_the_same_directory_is_not_an_orphan(service, store, tmp_path, monkeypatch):
+	"""`profile_name` is part of the match. An account called `a@b.com` owns `a_b.com`, and
+	comparing raw names would offer a live account's profile up for deletion."""
+	monkeypatch.setenv('CHECKIN_BROWSER_PROFILE_DIR', str(tmp_path))
+	_profile(tmp_path, 'github', 'a_b.com')
+	store.create(name='a@b.com', base_url='https://x.test', login_method='github')
+
+	assert service.orphan_profiles() == []
+
+
+def test_an_old_layout_profile_is_told_apart_from_a_provider_directory(service, store, tmp_path, monkeypatch):
+	"""A profile keyed by site sits directly under the root, so its Chrome subdirectories
+	would otherwise be read as account names — which is how one listing reported `Default` and
+	`ShaderCache` as three separate orphaned accounts."""
+	monkeypatch.setenv('CHECKIN_BROWSER_PROFILE_DIR', str(tmp_path))
+	old = tmp_path / 'keyed-by-site'
+	(old / 'Default').mkdir(parents=True)
+	(old / 'ShaderCache').mkdir()
+	(old / 'Default' / 'Cookies').write_bytes(b'x')
+	_profile(tmp_path, 'github', 'orphan')
+
+	found = {o.key: o for o in service.orphan_profiles()}
+
+	assert set(found) == {'keyed-by-site', 'github/orphan'}
+	assert found['keyed-by-site'].old_layout is True
+	assert found['keyed-by-site'].provider is None
+	assert found['github/orphan'].old_layout is False
+
+
+def test_deleting_orphans_takes_only_what_was_listed(service, store, tmp_path, monkeypatch):
+	monkeypatch.setenv('CHECKIN_BROWSER_PROFILE_DIR', str(tmp_path))
+	go = _profile(tmp_path, 'github', 'go')
+	stay = _profile(tmp_path, 'github', 'stay')
+
+	assert service.delete_orphan_profiles(['github/go']) == 1
+	assert not go.exists()
+	assert stay.exists(), 'an orphan not named must not be swept up with it'
+
+
+def test_deleting_orphans_skips_one_that_stopped_being_an_orphan(service, store, tmp_path, monkeypatch):
+	"""The list is a snapshot and this is `rmtree`. If an account was added back under that
+	name while the dialog sat open, the profile is in use again."""
+	monkeypatch.setenv('CHECKIN_BROWSER_PROFILE_DIR', str(tmp_path))
+	prof = _profile(tmp_path, 'github', 'reclaimed')
+	store.create(name='reclaimed', base_url='https://x.test', login_method='github')
+
+	assert service.delete_orphan_profiles(['github/reclaimed']) == 0
+	assert prof.exists(), 'the profile of a live account must survive a stale list'
+
+
+def test_deleting_orphans_refuses_a_key_that_climbs_out(service, store, tmp_path, monkeypatch):
+	monkeypatch.setenv('CHECKIN_BROWSER_PROFILE_DIR', str(tmp_path / 'root'))
+	(tmp_path / 'root').mkdir()
+	outside = tmp_path / 'precious'
+	outside.mkdir()
+	(outside / 'keep.txt').write_text('not a profile')
+
+	assert service.delete_orphan_profiles(['../precious', '../../precious']) == 0
+	assert outside.exists() and (outside / 'keep.txt').exists()
+
+
+async def test_a_visit_account_renews_its_own_card_from_the_idp_session(service, store, stub, monkeypatch):
+	"""A `visit` account with no password is not stuck when its site session lapses.
+
+	The site session is what the whole mechanism runs on — load an authenticated page and
+	the bonus is collected — and no `visit` run ever mints one, so the day it expires the
+	account goes dark. But the *IdP* session in the same profile outlives it by weeks, and
+	the hop that trades one for the other is redirects and a consent click: nothing a
+	headless run cannot do. Measured on relay8, one card carried 13 days.
+
+	Before this, the only branch that could re-login required a password an OAuth-only
+	account is unable to have (`PUT /api/user/self` verifies `original_password`), so the
+	owner was told to check credentials they never set.
+	"""
+	import panel.browser_login as browser_login
+
+	logins, visits = [], []
+	user = {'id': 169050, 'username': 'linuxdo_1', 'quota': 87_500_000}
+
+	async def visit(**kw):
+		visits.append(kw)
+		if len(visits) == 1:  # the lapsed card: the page loads, nobody is logged in
+			return browser_login.BrowserVisit(before=None, after=None, session=None, checkin_at=None, held=True)
+		return browser_login.BrowserVisit(
+			before={'id': 169050, 'quota': 87_000_000}, after=user, session='fresh-card', checkin_at=None, held=True
+		)
+
+	async def login(**kw):
+		logins.append(kw)
+		return browser_login.BrowserLogin('fresh-card', user)
+
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	monkeypatch.setattr(browser_login, 'browser_login', login)
+	account = store.create(name='any-ld', base_url='https://x.test', login_method='linuxdo', mechanism='visit')
+
+	outcome = await service.check_in(account.id)
+
+	assert outcome.success, 'the renewal is the whole point; a lapsed card is not a dead account'
+	assert len(logins) == 1, 'exactly one OAuth hop — it costs a browser launch'
+	assert logins[0]['headless'] is True, 'no window: the IdP cookie is already in the profile'
+	assert len(visits) == 2, 'and the visit is retried with the new card'
+	assert store.get(account.id).session == 'fresh-card', 'the won card is kept, not thrown away'
+
+
+async def test_a_visit_account_with_a_password_does_not_burn_an_oauth_hop(service, store, stub, monkeypatch):
+	"""The counterpart: `browser_visit` renews a password account by itself, inside the one
+	launch it already has. Adding a second launch for those would double the cost of every
+	lapsed day for nothing."""
+	import panel.browser_login as browser_login
+
+	logins = []
+
+	async def visit(**kw):
+		return browser_login.BrowserVisit(
+			before=None, after={'id': 216481, 'quota': 87_500_000}, session='sess', checkin_at=None, held=True
+		)
+
+	async def login(**kw):
+		logins.append(kw)
+		raise AssertionError('a password account must not reach the OAuth renewal')
+
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	monkeypatch.setattr(browser_login, 'browser_login', login)
+	account = store.create(
+		name='any-pw', base_url='https://x.test', username='someone', password='pw', mechanism='visit'
+	)
+
+	outcome = await service.check_in(account.id)
+
+	assert outcome.success
+	assert logins == [], 'the password branch inside browser_visit already handled it'
+
+
+async def test_a_renewal_that_cannot_land_still_says_what_would_fix_it(service, store, stub, monkeypatch):
+	"""When the IdP session has lapsed too, the headless hop cannot help and the owner has
+	to open a window once. So a failed renewal must not swallow the advice — and must not
+	blame a password an OAuth-only account never had."""
+	import panel.browser_login as browser_login
+
+	visits = []
+
+	async def visit(**kw):
+		visits.append(kw)
+		return browser_login.BrowserVisit(before=None, after=None, session=None, checkin_at=None, held=True)
+
+	tried = []
+
+	async def login(**kw):
+		tried.append(kw)
+		raise RuntimeError('linuxdo 需要先人工登录一次')
+
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	monkeypatch.setattr(browser_login, 'browser_login', login)
+	account = store.create(name='any-ld', base_url='https://x.test', login_method='linuxdo', mechanism='visit')
+
+	outcome = await service.check_in(account.id)
+
+	assert len(tried) == 1, 'the renewal has to be attempted, or this tests nothing'
+	assert outcome.success is False
+	assert '浏览器登录' in outcome.error, 'the one thing that fixes a lapsed IdP session'
+	assert '账号密码' not in outcome.error, 'never blame a credential this account cannot have'
+	assert len(visits) == 1, 'no retry when the renewal did not land — the second visit would fail alike'
+
+
+async def test_a_renewal_is_only_attempted_when_the_card_is_actually_gone(service, store, stub, monkeypatch):
+	"""An OAuth `visit` account whose card is still live must not pay for an OAuth hop it
+	does not need. This is the 13-day case: the same card, reused every day, no login."""
+	import panel.browser_login as browser_login
+
+	logins = []
+
+	async def visit(**kw):
+		return browser_login.BrowserVisit(
+			before={'id': 169050, 'quota': 87_000_000},
+			after={'id': 169050, 'quota': 87_500_000},
+			session='same-old-card',
+			checkin_at=None,
+			held=True,
+		)
+
+	async def login(**kw):
+		logins.append(kw)
+		raise AssertionError('a live card must never trigger a renewal')
+
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	monkeypatch.setattr(browser_login, 'browser_login', login)
+	account = store.create(name='any-ld', base_url='https://x.test', login_method='linuxdo', mechanism='visit')
+
+	outcome = await service.check_in(account.id)
+
+	assert (outcome.success, outcome.checked_in) == (True, True), 'the balance moved: the bonus landed'
+	assert logins == [], 'no OAuth round trip on a day the card still works'
+
+
+@pytest.mark.parametrize('receipt,success,checked', [
+	('earlier_today', True, False),
+	('during_run', True, True),
+	('yesterday', False, False),
+	('unconfirmed', False, None),
+])
+async def test_open_only_completion_requires_today_allowance_receipt(service, store, monkeypatch, receipt, success, checked):
+	monkeypatch.setenv('CHECKIN_OPEN_ONLY_HOSTS', 'relay16.example')
+	from panel import browser_login
+	from panel import service as service_module
+	now = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+	monkeypatch.setattr(service_module.time, 'time', lambda: now)
+	stamp = {'earlier_today': now - 3600, 'during_run': now, 'yesterday': now - 86400, 'unconfirmed': None}[receipt]
+	user = {'id': 23, 'username': 'alice', 'quota': 52_500_000}
+	async def visit(**kw):
+		assert kw['open_only'] is True
+		return browser_login.BrowserVisit(before=user, after=user, session='rotated-refresh', checkin_at=stamp)
+	async def forbidden(*_, **__):
+		raise AssertionError('open_only type-1 allowance must not use OAuth or generic type-4/status reconciliation')
+	site = newapi.SiteInfo(base_url='https://relay16.example', status_path='/api/user/checkin')
+	async def attempt(account, *, interactive=False):
+		return await service._browser_visit(account, site, open_only=True), site
+	monkeypatch.setattr(browser_login, 'browser_visit', visit)
+	monkeypatch.setattr(service, '_attempt', attempt)
+	monkeypatch.setattr(service, '_renew_visit_session', forbidden)
+	monkeypatch.setattr(newapi, 'last_checkin_at', forbidden)
+	monkeypatch.setattr(newapi, 'checkin_status', forbidden)
+	account = store.create(name='open_only-proof', base_url='https://relay16.example', login_method='github', mechanism='visit')
+	outcome = await service.check_in(account.id)
+	assert (outcome.success, outcome.checked_in) == (success, checked)
+	assert outcome.awarded is None, 'an existing daily receipt is not money won by this run'
+	assert bool(outcome.error) is not success
+	saved = store.get(account.id)
+	assert saved.session == 'rotated-refresh', 'save the rotated credential even when the allowance is unconfirmed'
+	assert saved.last_success == success and saved.last_checked_in == checked
+	assert saved.last_quota == pytest.approx(105.0)
+
+
+@pytest.mark.parametrize('configured,base_url,expected', [
+	(None, 'https://relay16.example', False),
+	('', 'https://relay16.example', False),
+	(' , , ', 'https://relay16.example', False),
+	('relay16.example', 'https://relay16.example/console', True),
+	(' relay17.example, RELAY16.EXAMPLE. , ', 'https://ReLaY16.Example.:443', True),
+	('relay16.example', 'https://sub.relay16.example', False),
+	('relay16.example', 'https://relay16.example.attacker.test', False),
+	('relay16.example', 'https://relay16.example@attacker.test', False),
+	('https://relay16.example', 'https://relay16.example', False),
+])
+def test_open_only_hosts_require_explicit_exact_hostname(monkeypatch, configured, base_url, expected):
+	from panel.service import _open_only_visit
+	if configured is None:
+		monkeypatch.delenv('CHECKIN_OPEN_ONLY_HOSTS', raising=False)
+	else:
+		monkeypatch.setenv('CHECKIN_OPEN_ONLY_HOSTS', configured)
+	assert _open_only_visit(Account(id=1, name='A', base_url=base_url)) is expected
