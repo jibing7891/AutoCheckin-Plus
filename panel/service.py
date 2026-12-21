@@ -644,12 +644,13 @@ class CheckInService:
 		if site.backend == 'sub2api_jarvis':
 			from panel import sub2api_jarvis
 			return await sub2api_jarvis.check_in(login), site
-		if site.backend == 'sub2api_redeem_checkin':
+		if site.backend in ('sub2api_dashboard', 'sub2api_calendar', 'sub2api_redeem_checkin'):
 			from panel import sub2api_calendar
-			return await sub2api_calendar.check_in(login, redeem_checkin=True), site
-		if site.backend in ('sub2api_dashboard', 'sub2api_calendar'):
-			from panel import sub2api_calendar
-			return await sub2api_calendar.check_in(login, dashboard=site.backend == 'sub2api_dashboard'), site
+			if site.backend == 'sub2api_dashboard':
+				return await sub2api_calendar.check_in(login, dashboard=True, turnstile_enabled=site.turnstile), site
+			if site.backend == 'sub2api_redeem_checkin':
+				return await sub2api_calendar.check_in(login, redeem_checkin=True), site
+			return await sub2api_calendar.check_in(login), site
 		if site.backend == 'sub2api_custom_claim':
 			from panel import sub2api_custom_claim
 			return await sub2api_custom_claim.check_in(login, site.status_path, site.checkin_path), site

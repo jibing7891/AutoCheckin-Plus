@@ -18,6 +18,7 @@ SETTINGS = '/api/v1/settings/public'
 LOGIN = '/api/v1/auth/login'
 PROFILE = '/api/v1/auth/me'
 DASHBOARD = '/api/v1/user/checkin'
+HIYO = '/api/v1/checkin'
 REDEEM_CHECKIN = '/api/v1/redeem/checkin'
 
 
@@ -447,6 +448,75 @@ async def test_dashboard_claim_once_then_confirm(site, reply, confirmed, succeed
 async def test_dashboard_verify_token_only_reads_dashboard(site):
 	site(('GET', DASHBOARD, ok({'enabled': True, 'claimed_today': False})))
 	assert await calendar.verify_access_token(ORIGIN, 'saved', dashboard=True)
+
+
+def hiyo_status(**changes):
+	return {
+		'enabled': True, 'daily_claimed': False, 'daily_available': True, 'can_claim': True,
+		'amount_min': 3, 'amount_max': 3, 'bonus_available': 0, **changes,
+	}
+
+
+@pytest.mark.parametrize('origin', ['https://free.hiyo.top'])
+class TestHiyoDashboard:
+	async def test_password_login_then_one_daily_claim_and_balance(self, site, origin):
+		done = hiyo_status(daily_claimed=True, daily_available=False, bonus_available=1)
+		requests = site(
+			('GET', SETTINGS, ok({'turnstile_enabled': False})),
+			('POST', LOGIN, ok({'access_token': 'fresh', 'refresh_token': 'refresh'})),
+			('GET', HIYO, ok(hiyo_status())),
+			('POST', HIYO, ok({'amount': 3, 'status': done, 'balance': 103.25})),
+			('GET', HIYO, ok(done)),
+			('GET', PROFILE, ok({'balance': 103.25})),
+		)
+		result = await calendar.check_in(Login(base_url=origin, username='name', password='pass'), dashboard=True)
+		assert result.success and result.checked_in is True
+		assert (result.awarded, result.after_quota, result.session) == (3, 103.25, 'refresh')
+		assert json.loads(requests[3].content) == {}
+		assert all(r.headers['Authorization'] == 'Bearer fresh' for r in requests[2:])
+
+	@pytest.mark.parametrize(('changes', 'success'), [
+		({'daily_claimed': True, 'daily_available': False, 'bonus_available': 1}, True),
+		({'daily_available': False, 'bonus_available': 1}, False),
+		({'can_claim': False, 'tokens_met': False, 'min_tokens': 5000}, False),
+		({'enabled': False}, False), ({'turnstile_required': True}, False),
+	])
+	async def test_no_bonus_or_ineligible_submission(self, site, origin, changes, success):
+		site(('GET', HIYO, ok(hiyo_status(**changes))), ('GET', PROFILE, ok({'balance': 100.25})))
+		result = await calendar.check_in(Login(base_url=origin, access_token='saved'), dashboard=True)
+		assert result.success is success and not result.checked_in
+		assert result.awarded is None and result.after_quota == 100.25
+		if changes.get('tokens_met') is False:
+			assert '活跃度不足' in result.error
+
+	@pytest.mark.parametrize('changes', [
+		{'daily_claimed': 0}, {'daily_available': 'true'}, {'can_claim': 1}, {'enabled': None},
+	])
+	async def test_malformed_flags_stop_before_claim(self, site, origin, changes):
+		site(('GET', HIYO, ok(hiyo_status(**changes))))
+		result = await calendar.check_in(Login(base_url=origin, access_token='saved'), dashboard=True)
+		assert not result.success
+
+	@pytest.mark.parametrize('confirmed', [False, True])
+	async def test_timeout_requires_daily_confirmation_and_never_reposts(self, site, origin, confirmed):
+		site(
+			('GET', HIYO, ok(hiyo_status())), ('POST', HIYO, httpx.ReadTimeout('lost')),
+			('GET', HIYO, ok(hiyo_status(daily_claimed=confirmed, daily_available=not confirmed, bonus_claimed_today=1))),
+			('GET', PROFILE, ok({'balance': 103.25})),
+		)
+		result = await calendar.check_in(Login(base_url=origin, access_token='saved'), dashboard=True)
+		assert result.success is confirmed and not result.checked_in and result.awarded is None
+
+	async def test_token_check_only_reads_hiyo_status(self, site, origin):
+		site(('GET', HIYO, ok(hiyo_status())))
+		assert await calendar.verify_access_token(origin, 'saved', dashboard=True)
+
+	async def test_public_verification_setting_stops_daily_claim(self, site, origin):
+		site(('GET', HIYO, ok(hiyo_status())), ('GET', PROFILE, ok({'balance': 100.25})))
+		result = await calendar.check_in(
+			Login(base_url=origin, access_token='saved'), dashboard=True, turnstile_enabled=True,
+		)
+		assert not result.success and '人机验证' in result.error
 
 
 async def test_redeem_checkin_waits_until_site_opens_and_rechecks_status(site):

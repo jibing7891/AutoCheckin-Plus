@@ -17,6 +17,7 @@ from panel.newapi import Login, Outcome
 STATUS_PATH = '/api/checkin/status'
 CLAIM_PATH = '/api/checkin'
 DASHBOARD_PATH = f'{sub2api.API}/user/checkin'
+HIYO_PATH = f'{sub2api.API}/checkin'
 REDEEM_CHECKIN_PATH = f'{sub2api.API}/redeem/checkin'
 BEIJING = ZoneInfo('Asia/Shanghai')
 
@@ -48,6 +49,26 @@ def is_https_root(base_url: str) -> bool:
 		        and re.fullmatch(rf'{label}(?:\.{label})*\.?', host, re.I) is not None)
 	except (ValueError, UnicodeError):
 		return False
+
+
+def dashboard_path(base_url: str) -> str:
+	if is_https_root(base_url):
+		url = urlsplit(base_url)
+		if url.hostname == 'free.hiyo.top' and url.port in (None, 443):
+			return HIYO_PATH
+	return DASHBOARD_PATH
+
+
+def _hiyo_status(data: dict) -> dict:
+	# Hiyo uses the same button for the daily check-in and extra spending rewards.
+	# can_claim alone can still be true after the daily reward was collected.
+	if not all(type(data.get(key)) is bool for key in ('daily_claimed', 'daily_available', 'can_claim')):
+		raise _SiteError('Hiyo Free 未返回有效的每日签到状态')
+	return {
+		**data,
+		'claimed_today': data['daily_claimed'],
+		'can_checkin': data['can_claim'] and data['daily_available'],
+	}
 
 
 def _accepted(response: httpx.Response) -> dict | None:
@@ -86,6 +107,8 @@ async def _read_status(
 	data = _accepted(response)
 	if data is None:
 		raise _SiteError(f'站点未返回有效的签到状态（HTTP {response.status_code}）')
+	if status_path == HIYO_PATH:
+		data = _hiyo_status(data)
 	checked_in = data.get('checked_in') if redeem_checkin else (
 		data.get('claimed_today') if dashboard else data.get('checked_in_today')
 	)
@@ -128,7 +151,8 @@ async def verify_access_token(base_url: str, token: str, *, dashboard: bool = Fa
 		return False
 	try:
 		async with sub2api._client(base_url) as client:
-			return await _read_status(client, token, dashboard) is not None
+			path = dashboard_path(base_url) if dashboard else None
+			return await _read_status(client, token, dashboard, status_path=path) is not None
 	except (httpx.HTTPError, ValueError):
 		return False
 
@@ -293,6 +317,7 @@ async def _claim(
 	try:
 		response = await client.post(
 			claim_path or (DASHBOARD_PATH if dashboard else CLAIM_PATH),
+			json={} if claim_path == HIYO_PATH else None,
 			headers={'Authorization': f'Bearer {credentials.access_token}'},
 			follow_redirects=False,
 		)
@@ -315,7 +340,7 @@ async def _claim(
 	# An existing record confirms today's check-in even if we cannot attribute it to this run.
 	receipt_status = granted.get('status') if granted is not None and dashboard else None
 	if dashboard and isinstance(receipt_status, dict):
-		receipt_checked = receipt_status.get('claimed_today')
+		receipt_checked = receipt_status.get('daily_claimed' if claim_path == HIYO_PATH else 'claimed_today')
 		if type(receipt_checked) is not bool:
 			receipt_checked = receipt_status.get('checked_in_today')
 		if type(receipt_checked) is bool:
@@ -334,12 +359,14 @@ async def check_in(
 	*,
 	dashboard: bool = False,
 	redeem_checkin: bool = False,
+	turnstile_enabled: bool = False,
 ) -> Outcome:
 	if not is_https_root(login.base_url):
 		return Outcome(False, error='签到日历需要网站的 HTTPS 根地址')
 	credentials = Outcome(False, access_token=login.access_token, session=login.session, api_user=login.api_user)
-	status_path = REDEEM_CHECKIN_PATH if redeem_checkin else None
-	claim_path = REDEEM_CHECKIN_PATH if redeem_checkin else None
+	status_path = dashboard_path(login.base_url) if dashboard else None
+	if redeem_checkin:
+		status_path = REDEEM_CHECKIN_PATH
 	status_params = redeem_checkin_params() if redeem_checkin else None
 	uses_dashboard_status = dashboard or redeem_checkin
 	try:
@@ -366,14 +393,23 @@ async def check_in(
 					)
 				else:
 					result = replace(credentials, error='站点已暂停每日签到')
-			elif any(status.get(key, False) is not False for key in ('turnstile_required', 'captcha_required')):
+			elif (status_path == HIYO_PATH and turnstile_enabled) or any(
+				status.get(key, False) is not False for key in ('turnstile_required', 'captcha_required')
+			):
 				result = replace(credentials, error='签到需要人机验证，请在官网完成')
+			elif status_path == HIYO_PATH and not status['can_checkin']:
+				min_tokens = status.get('min_tokens')
+				message = 'Hiyo Free 暂未开放每日签到'
+				if (not status['can_claim'] and status.get('tokens_met') is False
+						and type(min_tokens) in (int, float) and min_tokens > 0):
+					message = 'Hiyo Free 今日活跃度不足，暂时无法签到'
+				result = replace(credentials, error=message)
 			elif not status['can_checkin']:
 				result = replace(credentials, error='站点当前不允许该账号签到')
 			else:
 				result = await _claim(
 					client, status, credentials, uses_dashboard_status,
-					status_path=status_path, claim_path=claim_path,
+					status_path=status_path, claim_path=status_path,
 					status_params=status_params, redeem_checkin=redeem_checkin,
 				)
 			result.after_quota = await _read_balance(client, credentials.access_token)

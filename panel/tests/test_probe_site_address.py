@@ -146,6 +146,22 @@ async def test_jarvis_perks_route_is_detected_from_its_advertised_menu(wire):
 	assert not list(routes)
 
 
+@pytest.mark.parametrize('origin,path', [
+	('https://free.hiyo.top', '/api/v1/checkin'),
+	('https://free.hiyo.top:9443', DASHBOARD),
+	('https://free.hiyo.top.example.test', DASHBOARD),
+])
+async def test_hiyo_dashboard_only_uses_its_own_checkin_route(wire, origin, path):
+	routes = sub2api_routes(
+		wire, (STANDARD, httpx.Response(404)), (REDEEM_CHECKIN, httpx.Response(404)),
+		(path, httpx.Response(401, json={'code': 'UNAUTHORIZED'})), origin=origin,
+	)
+	site = await newapi.probe(origin + '/')
+	assert (site.backend, site.status_path, site.checkin_path) == ('sub2api_dashboard', path, path)
+	assert site.mechanism == 'endpoint'
+	assert not list(routes)
+
+
 @pytest.mark.parametrize('origin,menu', [
 	('https://sub.omniai.cc', 'https://sub.omniai.cc/checkin/'),
 	(ORIGIN, '/checkin'),

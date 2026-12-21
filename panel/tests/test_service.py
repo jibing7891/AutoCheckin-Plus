@@ -219,7 +219,7 @@ async def test_sub2api_alternate_dispatch(service, store, stub, monkeypatch, bac
 
 	_, box = stub
 	box['site'] = newapi.SiteInfo(
-		base_url='https://site.test', backend=backend,
+		base_url='https://site.test', backend=backend, turnstile=dashboard,
 		checkin_path=sub2api_calendar.DASHBOARD_PATH if dashboard else sub2api_calendar.CLAIM_PATH,
 		status_path=sub2api_calendar.DASHBOARD_PATH if dashboard else sub2api_calendar.STATUS_PATH,
 	)
@@ -227,14 +227,14 @@ async def test_sub2api_alternate_dispatch(service, store, stub, monkeypatch, bac
 	expected = newapi.Outcome(True, checked_in=False)
 	used = []
 
-	async def check_in(login, *, dashboard=False, redeem_checkin=False):
-		used.append((login, dashboard, redeem_checkin))
+	async def check_in(login, *, dashboard=False, redeem_checkin=False, turnstile_enabled=False):
+		used.append((login, dashboard, redeem_checkin, turnstile_enabled))
 		return expected
 
 	monkeypatch.setattr(sub2api_calendar, 'check_in', check_in)
 	assert await service.check_in(account.id) == expected
 	assert len(used) == 1 and used[0][0].username == 'email'
-	assert used[0][1:] == (dashboard, redeem_checkin)
+	assert used[0][1:] == (dashboard, redeem_checkin, box['site'].turnstile)
 
 
 def test_access_token_password_credentials_are_only_used_when_recovery_is_enabled(store, service):

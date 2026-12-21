@@ -648,10 +648,10 @@ async def _sub2api_routes(anon: httpx.AsyncClient, site: SiteInfo, public: dict)
 				status_path=calendar.REDEEM_CHECKIN_PATH,
 				checkin_path=calendar.REDEEM_CHECKIN_PATH,
 			)
-		dashboard = await status_at(calendar.DASHBOARD_PATH)
+		dashboard_path = calendar.dashboard_path(site.base_url)
+		dashboard = await status_at(dashboard_path)
 		if dashboard.status_code == 401 and _body(dashboard).get('code') == 'UNAUTHORIZED':
-			return replace(site, backend='sub2api_dashboard', status_path=calendar.DASHBOARD_PATH,
-			               checkin_path=calendar.DASHBOARD_PATH)
+			return replace(site, backend='sub2api_dashboard', status_path=dashboard_path, checkin_path=dashboard_path)
 	return replace(site, backend='sub2api_unavailable', status_path=None, checkin_path=None)
 
 
