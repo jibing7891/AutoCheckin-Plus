@@ -65,17 +65,20 @@ CHECKIN_LOG = re.compile(r'签到|check.?in', re.I)
 SYSTEM_LOG_TYPE = 4  # New API: 1 topup, 2 consume, 3 manage, 4 system, 5 error
 
 
-def _is_12zx_status_url(base_url: str, path: str) -> bool:
+def is_12zx_origin(base_url: str) -> bool:
 	try:
 		url = urlsplit(base_url)
 		return (
 			url.scheme == 'https' and (url.hostname or '').lower().rstrip('.') == 'api.12zx.net'
 			and url.port in (None, 443) and url.username is None and url.password is None
 			and url.path in ('', '/') and not url.query and not url.fragment
-			and path == '/api/user/checkin'
 		)
 	except ValueError:
 		return False
+
+
+def _is_12zx_status_url(base_url: str, path: str) -> bool:
+	return path == '/api/user/checkin' and is_12zx_origin(base_url)
 
 
 async def _12zx_today_checked_in(client: httpx.AsyncClient, path: str) -> Optional[bool]:
@@ -607,6 +610,13 @@ async def _sub2api_routes(anon: httpx.AsyncClient, site: SiteInfo, public: dict)
 	from panel import sub2api_calendar as calendar
 	from panel import sub2api_custom_claim as custom_claim
 	from panel import sub2api_jarvis as jarvis
+	# Hiyo exposes GitHub OAuth in the same public settings response used for its
+	# dashboard route. Keep this capability limited to the exact official HTTPS
+	# root because this login method selects a persistent GitHub browser profile.
+	if (calendar.is_https_root(site.base_url)
+		and calendar.dashboard_path(site.base_url) == calendar.HIYO_PATH
+		and public.get('github_oauth_enabled') is True):
+		site = replace(site, login_methods=('password', 'github'))
 
 	async def status_at(path, *, params=None):
 		response = await _probe_get(anon, path, params=params, follow_redirects=False)
@@ -673,10 +683,12 @@ async def probe(base_url: str) -> SiteInfo:
 	from the real run.
 	"""
 	info = SiteInfo(base_url=base_url.rstrip('/'))
-	from panel import luna_checkin, ninek, penguin, stellaisle, sub2api
+	from panel import luna_checkin, ninek, penguin, stellaisle, sub2api, ziro
 
 	if stellaisle.matches_site(base_url):
 		return stellaisle.site_info()
+	if ziro.matches_site(base_url):
+		return await ziro.probe(base_url)
 	if ninek.matches_site(info.base_url):
 		return SiteInfo(
 			base_url=ninek.ORIGIN, backend='ninek', login_methods=('password', 'access_token'),

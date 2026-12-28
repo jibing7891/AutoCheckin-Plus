@@ -24,7 +24,7 @@ import {
   type SiteInfo,
 } from './api'
 import { EyeIcon, EyeOffIcon } from './icons'
-import { hasStellaisleRecovery, isStellaisle, stellaisleMethods } from './checkinDisplay'
+import { hasStellaisleRecovery, isHiyoGitHub, isStellaisle, isZiroSite, stellaisleMethods } from './checkinDisplay'
 
 interface AccountFormProps {
   account?: Account | null
@@ -165,11 +165,13 @@ export default function AccountForm({ account, isOpen, onClose, onSaved }: Accou
   const [site, setSite] = useState<SiteInfo | null>(null)
   const isNineK = site?.backend === 'ninek'
   const stellaisle = isStellaisle(withScheme(baseUrl))
+  const ziro = isZiroSite(withScheme(baseUrl))
   const switchingStellaisle = !!account && isStellaisle(account.base_url) !== stellaisle
   const methods = stellaisle ? stellaisleMethods(account) : usable(site, selectedMethod)
   const method = stellaisle && !methods.includes(selectedMethod) ? 'password' : selectedMethod
-  const mechanism = stellaisle ? 'auto' : selectedMechanism
-  const autoRecover = selectedRecovery && (!stellaisle || method === 'password')
+  const hiyoGitHub = isHiyoGitHub(withScheme(baseUrl), method)
+  const mechanism = stellaisle || hiyoGitHub ? 'auto' : selectedMechanism
+  const autoRecover = !hiyoGitHub && selectedRecovery && (!stellaisle || method === 'password')
   const probeId = useRef(0)
   const [probing, setProbing] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -270,13 +272,13 @@ export default function AccountForm({ account, isOpen, onClose, onSaved }: Accou
         login_method: method,
         auto_recover: autoRecover,
         mechanism,
-        username: username || undefined,
-        ...credentialPatch(stellaisle
+        username: hiyoGitHub ? username.trim() : username || undefined,
+		...(hiyoGitHub ? { password: null } : credentialPatch(stellaisle
           ? { password: method === 'password' ? password : '', access_token: '', session: '' }
           : isNineK
           ? { password: method === 'password' ? password : '', access_token: method === 'access_token' ? accessToken : '', session: '' }
-          : { password, access_token: accessToken, session: refreshToken || session }, clearCredentials),
-        api_user: isNineK || stellaisle ? undefined : apiUser || undefined,
+          : { password, access_token: accessToken, session: refreshToken || session }, clearCredentials)),
+        api_user: isNineK || stellaisle || hiyoGitHub ? undefined : apiUser || undefined,
         checkin_after: checkinAfter || undefined,
         enabled,
       }
@@ -361,7 +363,7 @@ export default function AccountForm({ account, isOpen, onClose, onSaved }: Accou
                     ))}
                 </div>
               )}
-              {!isNineK && !stellaisle && <Select
+              {!isNineK && !stellaisle && !hiyoGitHub && <Select
                 label="签到方式"
                 labelPlacement="outside"
                 selectedKeys={[mechanism]}
@@ -385,14 +387,20 @@ export default function AccountForm({ account, isOpen, onClose, onSaved }: Accou
                 }}
                 description={stellaisle
                   ? method === 'password' ? '面板会在飓星官网登录页填入账号和密码。' : '已保留原登录方式。请切换到账号密码以使用飓星签到。'
+                  : ziro ? 'Ziro 登录需要 Cloudflare 验证，面板会使用官网验证控件获取令牌。'
+                  : hiyoGitHub ? 'Hiyo Free 使用独立的浏览器窗口授权。无需在面板中填写 GitHub 密码。'
                   : isNineK ? '使用官网账号密码或登录令牌。保存时会验证登录并查询余额。' : '密码最快，OAuth 账号先点一次「浏览器登录」，无桌面环境可使用「会话 Cookie」。'}
                 classNames={SELECT_FIELD}
               >
                 {methods.map((m) => (
-                  <SelectItem key={m}>{stellaisle && m === 'password' ? '账号密码（官网登录）' : METHOD_LABELS[m]}</SelectItem>
+                  <SelectItem key={m}>
+                    {isHiyoGitHub(withScheme(baseUrl), m) ? 'GitHub 授权登录'
+                      : stellaisle && m === 'password' ? '账号密码（官网登录）'
+                        : ziro && m === 'password' ? '账号密码（官网验证）' : METHOD_LABELS[m]}
+                  </SelectItem>
                 ))}
               </Select>
-              {account && (
+              {account && !hiyoGitHub && (
                 <div className="space-y-2 text-xs text-default-500">
                   {switchingStellaisle
                     ? <p className="text-warning-600">切换站点后，原站的登录凭据和授权将清除。请重新填写新站的登录信息。</p>
@@ -410,14 +418,14 @@ export default function AccountForm({ account, isOpen, onClose, onSaved }: Accou
               {method === 'password' && (
                 <>
                   <Input
-                    label={isNineK || stellaisle ? '用户名或邮箱' : '用户名'}
+                    label={isNineK || stellaisle || ziro ? '用户名或邮箱' : '用户名'}
                     labelPlacement="outside"
                     value={username}
                     onValueChange={(value) => {
                       if (stellaisle && value !== username) setAutoRecover(false)
                       setUsername(value)
                     }}
-                    placeholder={stellaisle ? '飓星 API 用户名或邮箱' : isNineK ? 'NineK 用户名或邮箱' : '站点用户名'}
+                    placeholder={stellaisle ? '飓星 API 用户名或邮箱' : ziro ? 'Ziro 用户名或邮箱' : isNineK ? 'NineK 用户名或邮箱' : '站点用户名'}
                     classNames={FIELD}
                   />
                   <Input
@@ -456,7 +464,8 @@ export default function AccountForm({ account, isOpen, onClose, onSaved }: Accou
                   )}
                   {!stellaisle && site?.turnstile && (
                     <p className="text-xs text-warning">
-                      {usesAccountToken(site) ? accountTokenHint : '该站已启用登录人机验证，请使用官网支持的授权登录方式。'}
+                      {ziro ? '面板会通过 Ziro 官网的 Cloudflare 控件获取登录验证令牌；如果官网要求人工验证，请在官网完成后重试。'
+                        : usesAccountToken(site) ? accountTokenHint : '该站已启用登录人机验证，请使用官网支持的授权登录方式。'}
                     </p>
                   )}
                 </>
@@ -591,7 +600,23 @@ export default function AccountForm({ account, isOpen, onClose, onSaved }: Accou
                   )}
                 </>
               )}
-              {!stellaisle && (method === 'linuxdo' || method === 'github') && (
+              {hiyoGitHub && (
+                <>
+                  <Input
+                    label="Hiyo Free 邮箱或用户名（可选）"
+                    labelPlacement="outside"
+                    value={username}
+                    onValueChange={setUsername}
+                    description="填写后会核对 Hiyo Free 官网显示的账号身份。"
+                    classNames={FIELD}
+                  />
+                  <div className="space-y-1 text-xs leading-relaxed text-default-600">
+                    <p>保存后，单独点「签到」可登录并签到。只需授权时，点「浏览器登录」。</p>
+                    <p>首次授权或授权失效时，请在 5 分钟内按窗口提示阅读并确认条款，登录 GitHub 并完成授权。定时签到使用保存的 Hiyo 登录令牌，令牌过期后需重新授权。</p>
+                  </div>
+                </>
+              )}
+              {!stellaisle && !hiyoGitHub && (method === 'linuxdo' || method === 'github') && (
                 <>
                   <p className="text-xs text-default-500">
                     保存后在列表里点「浏览器登录」授权一次。能设密码就转成纯 HTTP，不能就继续走浏览器，每天自动。
@@ -669,7 +694,7 @@ export default function AccountForm({ account, isOpen, onClose, onSaved }: Accou
                   )}
                 </>
               )}
-              {!isNineK && !stellaisle && <Input
+              {!isNineK && !stellaisle && !hiyoGitHub && <Input
                 label="API User（可选）"
                 labelPlacement="outside"
                 value={apiUser}

@@ -457,6 +457,10 @@ def hiyo_status(**changes):
 	}
 
 
+def hiyo_profile(**changes):
+	return ok({'id': 42, 'email': 'member@example.test', 'username': 'member', 'balance': 23.36, **changes})
+
+
 @pytest.mark.parametrize('origin', ['https://free.hiyo.top'])
 class TestHiyoDashboard:
 	async def test_password_login_then_one_daily_claim_and_balance(self, site, origin):
@@ -465,14 +469,17 @@ class TestHiyoDashboard:
 			('GET', SETTINGS, ok({'turnstile_enabled': False})),
 			('POST', LOGIN, ok({'access_token': 'fresh', 'refresh_token': 'refresh'})),
 			('GET', HIYO, ok(hiyo_status())),
-			('POST', HIYO, ok({'amount': 3, 'status': done, 'balance': 103.25})),
+			('GET', PROFILE, hiyo_profile()),
+			('POST', HIYO, ok({'amount': 3, 'status': done, 'balance': 26.36})),
 			('GET', HIYO, ok(done)),
-			('GET', PROFILE, ok({'balance': 103.25})),
+			('GET', PROFILE, hiyo_profile(balance=26.36)),
 		)
-		result = await calendar.check_in(Login(base_url=origin, username='name', password='pass'), dashboard=True)
+		result = await calendar.check_in(Login(
+			base_url=origin, username='member@example.test', password='pass',
+		), dashboard=True)
 		assert result.success and result.checked_in is True
-		assert (result.awarded, result.after_quota, result.session) == (3, 103.25, 'refresh')
-		assert json.loads(requests[3].content) == {}
+		assert (result.awarded, result.after_quota, result.session, result.api_user) == (3, 26.36, 'refresh', '42')
+		assert json.loads(requests[4].content) == {}
 		assert all(r.headers['Authorization'] == 'Bearer fresh' for r in requests[2:])
 
 	@pytest.mark.parametrize(('changes', 'success'), [
@@ -482,10 +489,11 @@ class TestHiyoDashboard:
 		({'enabled': False}, False), ({'turnstile_required': True}, False),
 	])
 	async def test_no_bonus_or_ineligible_submission(self, site, origin, changes, success):
-		site(('GET', HIYO, ok(hiyo_status(**changes))), ('GET', PROFILE, ok({'balance': 100.25})))
+		site(('GET', HIYO, ok(hiyo_status(**changes))), ('GET', PROFILE, hiyo_profile()),
+		     ('GET', PROFILE, hiyo_profile()))
 		result = await calendar.check_in(Login(base_url=origin, access_token='saved'), dashboard=True)
 		assert result.success is success and not result.checked_in
-		assert result.awarded is None and result.after_quota == 100.25
+		assert result.awarded is None and result.after_quota == 23.36
 		if changes.get('tokens_met') is False:
 			assert '活跃度不足' in result.error
 
@@ -500,9 +508,10 @@ class TestHiyoDashboard:
 	@pytest.mark.parametrize('confirmed', [False, True])
 	async def test_timeout_requires_daily_confirmation_and_never_reposts(self, site, origin, confirmed):
 		site(
-			('GET', HIYO, ok(hiyo_status())), ('POST', HIYO, httpx.ReadTimeout('lost')),
+			('GET', HIYO, ok(hiyo_status())), ('GET', PROFILE, hiyo_profile()),
+			('POST', HIYO, httpx.ReadTimeout('lost')),
 			('GET', HIYO, ok(hiyo_status(daily_claimed=confirmed, daily_available=not confirmed, bonus_claimed_today=1))),
-			('GET', PROFILE, ok({'balance': 103.25})),
+			('GET', PROFILE, hiyo_profile(balance=26.36)),
 		)
 		result = await calendar.check_in(Login(base_url=origin, access_token='saved'), dashboard=True)
 		assert result.success is confirmed and not result.checked_in and result.awarded is None
@@ -511,8 +520,40 @@ class TestHiyoDashboard:
 		site(('GET', HIYO, ok(hiyo_status())))
 		assert await calendar.verify_access_token(origin, 'saved', dashboard=True)
 
+	async def test_hiyo_identity_mismatch_stops_before_daily_claim(self, site, origin):
+		requests = site(
+			('GET', HIYO, ok(hiyo_status())),
+			('GET', PROFILE, hiyo_profile(email='someone-else@example.test')),
+		)
+		result = await calendar.check_in(
+			Login(base_url=origin, access_token='saved', username='member@example.test'), dashboard=True,
+		)
+		assert not result.success and '账号' in result.error
+		assert [(request.method, request.url.path) for request in requests] == [
+			('GET', HIYO), ('GET', PROFILE),
+		]
+
+	async def test_hiyo_refresh_identity_mismatch_does_not_claim_or_replace_tokens(self, site, origin):
+		requests = site(
+			('GET', HIYO, httpx.Response(401, json={'code': 'UNAUTHORIZED'})),
+			('POST', REFRESH, ok({
+				'access_token': 'wrong-account-token', 'refresh_token': 'wrong-account-refresh',
+				'user': {'id': 84, 'email': 'someone-else@example.test'},
+			})),
+		)
+		result = await calendar.check_in(Login(
+			base_url=origin, login_method='github', access_token='expired', session='saved-refresh',
+			username='member@example.test',
+		), dashboard=True)
+		assert not result.success and '邮箱' in result.error
+		assert [(request.method, request.url.path) for request in requests] == [
+			('GET', HIYO), ('POST', REFRESH),
+		]
+		assert (result.access_token, result.session) == ('expired', 'saved-refresh')
+
 	async def test_public_verification_setting_stops_daily_claim(self, site, origin):
-		site(('GET', HIYO, ok(hiyo_status())), ('GET', PROFILE, ok({'balance': 100.25})))
+		site(('GET', HIYO, ok(hiyo_status())), ('GET', PROFILE, hiyo_profile()),
+		     ('GET', PROFILE, hiyo_profile()))
 		result = await calendar.check_in(
 			Login(base_url=origin, access_token='saved'), dashboard=True, turnstile_enabled=True,
 		)

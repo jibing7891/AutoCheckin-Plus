@@ -23,7 +23,7 @@ import httpx
 
 from panel import luna_lasso as luna_lasso_api
 from panel import luna_pot as luna_pot_api
-from panel import chatflows, ninek, stellaisle
+from panel import chatflows, ninek, stellaisle, ziro
 from panel import newapi
 from panel.luna_cards import LunaSiteError
 from panel.store import Account, AccountStore
@@ -348,7 +348,7 @@ class CheckInService:
 			if latest is None:
 				return newapi.Outcome(False, error='账号已删除，本次登录结果未写入')
 			if (account.login_method == 'access_token' or ninek.matches_site(account.base_url)
-				or stellaisle.matches_site(account.base_url)) and not self._same_login_credentials(latest, account):
+				or stellaisle.matches_site(account.base_url) or ziro.matches_site(account.base_url)) and not self._same_login_credentials(latest, account):
 				return newapi.Outcome(False, error='账号登录凭据在签到期间已更新，本次旧请求结果未应用，请重试')
 			account = latest
 			updates = {}
@@ -572,7 +572,7 @@ class CheckInService:
 		今日已签到, and no entry today means the login worked but the bonus did not land.
 		"""
 		if site is not None and (
-			site.backend in {'vyce', 'oneimg', 'penguin', 'ninek', 'stellaisle'} or site.backend.startswith('sub2api')
+				site.backend in {'vyce', 'oneimg', 'penguin', 'ninek', 'stellaisle', 'ziro'} or site.backend.startswith('sub2api')
 		):
 			# Native adapters own their status schema; New API logs cannot corroborate it.
 			return
@@ -629,6 +629,9 @@ class CheckInService:
 				account, interactive=interactive,
 				still_authorized=lambda: self._same_login_credentials(self.store.get(account.id), account),
 			), site
+		if site.backend == 'ziro':
+			from panel import ziro
+			return await ziro.check_in(account, site=site), site
 		login = self._login_for_site(account, site.backend)
 		if site.backend == 'ninek':
 			return await ninek.check_in(login), site
@@ -647,6 +650,8 @@ class CheckInService:
 		if site.backend in ('sub2api_dashboard', 'sub2api_calendar', 'sub2api_redeem_checkin'):
 			from panel import sub2api_calendar
 			if site.backend == 'sub2api_dashboard':
+				if sub2api_calendar.is_hiyo_site(account.base_url) and account.login_method == 'github':
+					return await self._attempt_hiyo_github(account, site, interactive=interactive), site
 				return await sub2api_calendar.check_in(login, dashboard=True, turnstile_enabled=site.turnstile), site
 			if site.backend == 'sub2api_redeem_checkin':
 				return await sub2api_calendar.check_in(login, redeem_checkin=True), site
@@ -701,6 +706,109 @@ class CheckInService:
 			# which only a browser can run (ADR-0012).
 			return await self._browser_visit(account, site), site
 		return outcome, site
+
+	async def _attempt_hiyo_github(
+		self, account: Account, site: newapi.SiteInfo, *, interactive: bool,
+	) -> newapi.Outcome:
+		from panel import sub2api_calendar
+
+		if not (account.access_token or account.session):
+			if not interactive:
+				return newapi.Outcome(
+					False, error='Hiyo Free 尚未完成 GitHub 授权，请点击「签到」并在浏览器窗口中确认条款和授权。',
+				)
+			try:
+				account = await self._hiyo_browser_login_and_store(account)
+			except Exception as exc:
+				return newapi.Outcome(False, error=f'Hiyo Free GitHub 授权未完成：{newapi.why(exc)}')
+
+		login = self._login_for_site(account, site.backend)
+		outcome = await sub2api_calendar.check_in(login, dashboard=True, turnstile_enabled=site.turnstile)
+		if interactive and not outcome.success and '站点登录状态已过期' in (outcome.error or ''):
+			# The HTTP path emits this only after authenticated status reads fail, before a claim.
+			try:
+				latest = self.store.get(account.id)
+				if latest is None:
+					return newapi.Outcome(False, error='账号已删除，未执行签到。')
+				account = await self._hiyo_browser_login_and_store(latest)
+				login = self._login_for_site(account, site.backend)
+				outcome = await sub2api_calendar.check_in(
+					login, dashboard=True, turnstile_enabled=site.turnstile,
+				)
+			except Exception as exc:
+				return newapi.Outcome(False, error=f'Hiyo Free 重新授权未完成：{newapi.why(exc)}')
+		return outcome
+
+	async def _hiyo_browser_login_and_store(self, account: Account) -> Account:
+		"""Complete Hiyo's GitHub OAuth in its persistent provider profile and store the token pair.
+
+		This runs only for an explicit visible sign-in or a user-triggered check-in. Scheduled
+		work uses the saved API token/refresh token and never accepts Hiyo's agreement for them.
+		"""
+		from panel import sub2api_calendar
+		from panel.browser_login import browser_login
+
+		result = await browser_login(
+			base_url=account.base_url,
+			provider='github',
+			account_name=account.name,
+			headless=False,
+			manual_confirmation=True,
+		)
+		if not result.access_token:
+			raise RuntimeError('浏览器没有收到 Hiyo Free 访问令牌，请在窗口中完成 GitHub 授权后重试')
+		latest = self.store.get(account.id)
+		if not self._same_login_credentials(latest, account):
+			raise RuntimeError('账号凭据已变更，本次浏览器授权未写入')
+
+		login = replace(
+			self._login(account), access_token=result.access_token,
+			session=result.refresh_token or '',
+		)
+		profile = await sub2api_calendar.read_identity(account.base_url, result.access_token)
+		identity = sub2api_calendar.identity_error(login, profile)
+		if identity:
+			raise RuntimeError(identity)
+		user = profile.get('user') if isinstance(profile.get('user'), dict) else profile
+		user_id = user.get('id') or profile.get('user_id')
+		username = user.get('username') or user.get('email')
+		updates = {
+			'password': '',  # GitHub is the Hiyo login, so discard any stale password-only setup.
+			'access_token': result.access_token,
+			'session': result.refresh_token or '',
+			'api_user': str(user_id) if user_id is not None else account.api_user,
+		}
+		if not account.username and isinstance(username, str) and username.strip():
+			updates['username'] = username.strip()
+		if not self._persist_credentials_if_unchanged(account, **updates):
+			raise RuntimeError('账号凭据已变更，本次浏览器授权未写入')
+		return self.store.get(account.id) or replace(account, **updates)
+
+	async def hiyo_browser_login(self, account_id: int) -> CredentialCheck:
+		"""Visible Hiyo-only login that does not auto-accept either site or GitHub consent."""
+		from panel import sub2api_calendar
+
+		account = self.store.get(account_id)
+		if account is None:
+			return CredentialCheck(False, reason=f'账号 {account_id} 不存在')
+		if account.login_method != 'github' or not sub2api_calendar.is_hiyo_site(account.base_url):
+			return CredentialCheck(False, reason='此浏览器授权流程仅适用于 Hiyo Free GitHub 账号')
+		if any(account_id in running for running in (
+			self._running, self._credential_running, self._lucky_running,
+			self._importing, self._balance_running, self._pot_running, self._lasso_running,
+		)):
+			return CredentialCheck(False, reason='该账号正在处理其他操作，请稍后再打开浏览器登录。')
+		self._credential_running.add(account_id)
+		try:
+			updated = await self._hiyo_browser_login_and_store(account)
+			self.store.reset_result(account_id)
+			return CredentialCheck(
+				True, kind='github', api_user=updated.api_user, username=updated.username, quota=updated.quota,
+			)
+		except Exception as exc:
+			return CredentialCheck(False, reason=newapi.why(exc))
+		finally:
+			self._credential_running.discard(account_id)
 
 	async def _browser_visit(self, account: Account, site: newapi.SiteInfo, *, open_only: bool = False) -> newapi.Outcome:
 		"""Load the site in a browser, hold its automatic check-in, then collect it on purpose.
@@ -1258,6 +1366,9 @@ class CheckInService:
 					outcome = await stellaisle.read_balance(
 						account, still_authorized=lambda: self._same_login_credentials(self.store.get(account.id), account),
 					)
+				elif site.backend == 'ziro':
+					from panel import ziro
+					outcome = await ziro.read_balance(account, site=site)
 				elif site.backend == 'oneimg':
 					from panel import oneimg
 					outcome = await oneimg.read_balance(login)

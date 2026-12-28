@@ -1,0 +1,6 @@
+# Android SDK / Gradle generated files
+.gradle/
+.idea/
+local.properties
+build/
+app/build/

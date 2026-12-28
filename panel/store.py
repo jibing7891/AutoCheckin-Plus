@@ -25,6 +25,7 @@ DEFAULT_CHAT_REQUEST_PROMPT = '你能帮我写一篇计算机导论论文吗'
 NINEK_REQUEST_PROMPT = '请只回复 OK。'
 DEFAULT_CHAT_REQUEST_FIRST_RUN_AT = '2026-12-08T00:00:00+08:00'
 CHAT_REQUEST_INTERVAL_DAYS = 3
+_RENEWAL_TIMEOUT = timedelta(minutes=10)
 # What grants the bonus. 'auto' (or empty) lets newapi.probe decide — an endpoint to
 # POST, or a fresh login. 'visit' is the one thing probing cannot see: the site runs
 # its own check-in when an authenticated page loads, and issues no receipt (ADR-0012).
@@ -105,6 +106,25 @@ CREATE TABLE IF NOT EXISTS action_rate_limits (
     next_at REAL NOT NULL
 );
 
+-- Renewal is opt-in for a particular 12ZX login. Keep only scheduling data
+-- and a local outcome here, separate from credentials and check-in results.
+CREATE TABLE IF NOT EXISTS twelvezx_renewals (
+    account_id INTEGER PRIMARY KEY,
+    auto_enabled INTEGER NOT NULL DEFAULT 0,
+    next_run_at TEXT,
+    last_attempt_at TEXT,
+    renewal_status TEXT NOT NULL DEFAULT 'idle',
+    renewal_message TEXT
+);
+
+CREATE TRIGGER IF NOT EXISTS clear_12zx_renewal_on_login_change
+AFTER UPDATE OF base_url, username, api_user, login_method ON accounts
+WHEN OLD.base_url IS NOT NEW.base_url OR OLD.username IS NOT NEW.username
+  OR OLD.api_user IS NOT NEW.api_user OR OLD.login_method IS NOT NEW.login_method
+BEGIN
+    DELETE FROM twelvezx_renewals WHERE account_id = OLD.id;
+END;
+
 -- One automatic Luna pool participation attempt per account and China calendar day.
 -- `attempted_at` is a durable reservation written before the remote POST, so a crash or
 -- timeout can never make the scheduler spend another 1000 credits for that same day.
@@ -145,6 +165,29 @@ CREATE TABLE IF NOT EXISTS announcements (
     first_seen_at TEXT NOT NULL,
     read_at TEXT,
     UNIQUE (source_key, external_id)
+);
+
+-- The optional model key belongs to this site alone. Never expose it in a snapshot.
+CREATE TABLE IF NOT EXISTS model_sources (
+    base_url TEXT PRIMARY KEY,
+    api_key TEXT,
+    source_type TEXT NOT NULL DEFAULT 'unknown',
+    account_id INTEGER,
+    status TEXT NOT NULL DEFAULT 'pending',
+    models TEXT NOT NULL DEFAULT '[]',
+    last_checked_at TEXT,
+    last_success_at TEXT,
+    last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS model_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    base_url TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    added TEXT NOT NULL,
+    removed TEXT NOT NULL,
+    detected_at TEXT NOT NULL,
+    read_at TEXT
 );
 '''
 
@@ -245,7 +288,7 @@ def _luna_pot_origin(base_url: str) -> Optional[str]:
 
 
 def announcement_source_url(base_url: str) -> str:
-	"""Return the site-level key used by the announcement monitor."""
+	"""Return the shared announcement and model monitor site key."""
 	from panel import ninek
 
 	if ninek.matches_site(base_url):
@@ -322,6 +365,17 @@ class Account:
 	@property
 	def has_password(self) -> bool:
 		return bool(self.username and self.password)
+
+
+@dataclass(frozen=True, repr=False)
+class ModelTarget:
+	"""One site's polling inputs, private to the monitor and the store."""
+	base_url: str
+	accounts: list[Account]
+	api_key: Optional[str]
+	source_type: str
+	account_id: Optional[int]
+	last_checked_at: Optional[str]
 
 
 def _to_account(row: sqlite3.Row) -> Account:
@@ -463,7 +517,7 @@ class AccountStore:
 			except sqlite3.IntegrityError:  # already duplicated: stay usable, say what to fix
 				print('[STORE] 有同名且同网站的账号，它们会共用一个浏览器 profile；改名后重启即可生效')
 			self._align_chat_request_schedules(conn)
-			self._prune_orphaned_announcement_sites(conn)
+			self._prune_orphaned_sites(conn)
 
 	@staticmethod
 	def _migrate_announcement_source_scope(conn: sqlite3.Connection) -> None:
@@ -660,9 +714,14 @@ class AccountStore:
 		}
 
 	@classmethod
-	def _prune_orphaned_announcement_sites(cls, conn: sqlite3.Connection) -> None:
+	def _prune_orphaned_sites(cls, conn: sqlite3.Connection) -> None:
 		"""Run in the same transaction as the account change or legacy migration."""
 		live_sites = cls._announcement_sites(conn)
+		model_sites = conn.execute('SELECT base_url FROM model_sources UNION SELECT base_url FROM model_changes')
+		orphaned = [(row[0],) for row in model_sites if row[0] not in live_sites]
+		if orphaned:
+			conn.executemany('DELETE FROM model_changes WHERE base_url = ?', orphaned)
+			conn.executemany('DELETE FROM model_sources WHERE base_url = ?', orphaned)
 		sites = conn.execute('''
 			SELECT source_key, base_url FROM announcement_sources
 			UNION SELECT source_key, base_url FROM announcements
@@ -736,7 +795,104 @@ class AccountStore:
 				(*values.values(), _now(), account_id),
 			)
 			if 'base_url' in values and values['base_url'] != row['base_url']:
-				self._prune_orphaned_announcement_sites(conn)
+				self._prune_orphaned_sites(conn)
+			if values.get('enabled') == 0:
+				self._cancel_renewal(conn, account_id)
+
+	@staticmethod
+	def _cancel_renewal(conn: sqlite3.Connection, account_id: int) -> None:
+		conn.execute(
+			"""UPDATE twelvezx_renewals SET renewal_status = 'skipped', renewal_message = '已停用，续期任务已取消'
+			   WHERE account_id = ? AND renewal_status = 'running'""", (account_id,),
+		)
+
+	@staticmethod
+	def _renewal_account_current(conn: sqlite3.Connection, account: Account) -> bool:
+		from panel.twelvezx_renewal import matches_site
+		return account.enabled and matches_site(account.base_url) and conn.execute(
+			'''SELECT 1 FROM accounts WHERE id = ? AND enabled = 1 AND base_url = ?
+			   AND username IS ? AND api_user IS ? AND login_method = ?''',
+			(account.id, account.base_url, account.username, account.api_user, account.login_method),
+		).fetchone() is not None
+
+	def renewal_state(self, account_id: int) -> dict:
+		with self._conn() as conn:
+			row = conn.execute(
+				'''SELECT auto_enabled, next_run_at, last_attempt_at, renewal_status, renewal_message
+				   FROM twelvezx_renewals WHERE account_id = ?''', (account_id,),
+			).fetchone()
+		if row is None:
+			return {
+				'auto_enabled': False, 'next_run_at': None, 'last_attempt_at': None,
+				'renewal_status': 'idle', 'renewal_message': None,
+			}
+		state = {**row, 'auto_enabled': bool(row['auto_enabled'])}
+		# A shutdown can leave a reservation without a receipt. Allow the panel
+		# to offer a manual retry, keeping the next automatic slot unchanged.
+		if state['renewal_status'] == 'running':
+			started = datetime.fromisoformat(state['last_attempt_at'])
+			if datetime.now(timezone.utc) - started >= _RENEWAL_TIMEOUT:
+				state.update(renewal_status='error', renewal_message='上次续期任务超时，请刷新确认有效期后重试')
+		return state
+
+	def set_renewal_enabled(self, account: Account, enabled: bool) -> bool:
+		with self._conn() as conn:
+			conn.execute('BEGIN IMMEDIATE')
+			if not self._renewal_account_current(conn, account):
+				return False
+			changed = conn.execute(
+				'''INSERT INTO twelvezx_renewals (account_id, auto_enabled) VALUES (?, ?)
+				   ON CONFLICT(account_id) DO UPDATE SET auto_enabled = excluded.auto_enabled, next_run_at = NULL
+				   WHERE auto_enabled != excluded.auto_enabled''', (account.id, int(enabled)),
+			)
+			if changed.rowcount and not enabled:
+				self._cancel_renewal(conn, account.id)
+		return True
+
+	def reserve_renewal(self, account: Account, now: datetime, *, manual: bool, interval_s: int) -> Optional[str]:
+		"""Claim a due or manual attempt across processes before opening the official page."""
+		if now.tzinfo is None:
+			now = now.replace(tzinfo=timezone.utc)
+		now = now.astimezone(timezone.utc)
+		with self._conn() as conn:
+			conn.execute('BEGIN IMMEDIATE')
+			if not self._renewal_account_current(conn, account):
+				return None
+			row = conn.execute('SELECT * FROM twelvezx_renewals WHERE account_id = ?', (account.id,)).fetchone()
+			auto = bool(row and row['auto_enabled'])
+			if not manual and (not auto or (row['next_run_at'] and datetime.fromisoformat(row['next_run_at']) > now)):
+				return None
+			last = datetime.fromisoformat(row['last_attempt_at']) if row and row['last_attempt_at'] else None
+			if last and row['renewal_status'] == 'running' and now - last < _RENEWAL_TIMEOUT:
+				return None
+			# Consecutive manual clicks can see the same clock value. Never reuse
+			# the previous attempt ID after cancellation or completion.
+			stamp = (last + timedelta(microseconds=1) if last and last >= now else now).isoformat()
+			next_at = (now + timedelta(seconds=interval_s)).isoformat() if auto else None
+			conn.execute(
+				"""INSERT INTO twelvezx_renewals (account_id, next_run_at, last_attempt_at, renewal_status)
+				   VALUES (?, ?, ?, 'running')
+				   ON CONFLICT(account_id) DO UPDATE SET next_run_at = excluded.next_run_at,
+				       last_attempt_at = excluded.last_attempt_at, renewal_status = 'running', renewal_message = NULL""",
+				(account.id, next_at, stamp),
+			)
+			return stamp
+
+	def finish_renewal(self, account: Account, attempt_at: str, status: str, message: str, *,
+					   next_at: Optional[datetime] = None) -> bool:
+		"""Accept only local outcome text for the still-active reservation."""
+		if status not in ('success', 'partial', 'needs_verification', 'error', 'skipped'):
+			raise ValueError('Invalid 12ZX renewal status')
+		with self._conn() as conn:
+			conn.execute('BEGIN IMMEDIATE')
+			if not self._renewal_account_current(conn, account):
+				return False
+			return conn.execute(
+				"""UPDATE twelvezx_renewals SET renewal_status = ?, renewal_message = ?,
+				       next_run_at = CASE WHEN auto_enabled THEN COALESCE(?, next_run_at) END
+				   WHERE account_id = ? AND last_attempt_at = ? AND renewal_status = 'running'""",
+				(status, message[:500], next_at.isoformat() if next_at else None, account.id, attempt_at),
+			).rowcount == 1
 
 	def update_lucky_card_settings(
 		self,
@@ -792,6 +948,12 @@ class AccountStore:
 				raise ValueError('请使用中转站的模型 API Key，官网登录令牌仅用于账号操作')
 			if enabled and (not stored_key or not model.strip() or not prompt.strip()):
 				raise ValueError('启用自动请求需要 API Key、模型和请求内容')
+			if stored_key != (row['chat_request_api_key'] or ''):
+				# A different key may see another group. Do not count that as a delisting.
+				conn.execute(
+					"DELETE FROM model_sources WHERE source_type = 'gateway' AND account_id = ? AND api_key IS NULL",
+					(account_id,),
+				)
 			next_at = row['chat_request_next_at']
 			if enabled and not row['chat_request_enabled'] and chatflows.gateway_for(row['base_url']) == chatflows.NINEK:
 				# Never bill a fresh opt-in for old schedule slots.
@@ -1178,8 +1340,9 @@ class AccountStore:
 		with self._conn() as conn:
 			conn.execute('BEGIN IMMEDIATE')
 			conn.execute('DELETE FROM luna_pot_history WHERE account_id = ?', (account_id,))
+			conn.execute('DELETE FROM twelvezx_renewals WHERE account_id = ?', (account_id,))
 			conn.execute('DELETE FROM accounts WHERE id = ?', (account_id,))
-			self._prune_orphaned_announcement_sites(conn)
+			self._prune_orphaned_sites(conn)
 
 	def record_result(
 		self,
@@ -1305,6 +1468,151 @@ class AccountStore:
 		with self._conn() as conn:
 			return {r['promo_id']: dict(r) for r in conn.execute('SELECT * FROM promo_state')}
 
+	def model_targets(self) -> dict[str, ModelTarget]:
+		"""Group enabled accounts by site in stable order, retaining disabled sites for the UI."""
+		with self._conn() as conn:
+			conn.execute('BEGIN')
+			sources = {r['base_url']: r for r in conn.execute(
+				'SELECT base_url, api_key, source_type, account_id, last_checked_at FROM model_sources',
+			)}
+			sites = {}
+			for row in conn.execute("SELECT * FROM accounts WHERE base_url != '' ORDER BY id"):
+				url = announcement_source_url(row['base_url'])
+				if url not in sites:
+					source = sources.get(url)
+					sites[url] = ModelTarget(
+						url, [], source['api_key'] if source else None, source['source_type'] if source else 'unknown',
+						source['account_id'] if source else None, source['last_checked_at'] if source else None,
+					)
+				if row['enabled']:
+					sites[url].accounts.append(_to_account(row))
+		return sites
+
+	def set_model_key(self, base_url: str, api_key: Optional[str]) -> bool:
+		"""Changing the site-specific key resets only the baseline, never scheduled sends."""
+		from panel import chatflows, sub2api_calendar
+		with self._conn() as conn:
+			conn.execute('BEGIN IMMEDIATE')
+			if base_url not in self._announcement_sites(conn):
+				return False
+			if api_key is not None:
+				if not (chatflows.gateway_for(base_url) or sub2api_calendar.is_https_root(base_url)):
+					raise ValueError('请使用站点的 HTTPS 根地址配置监测 Key')
+				api_key = api_key.strip()
+				chatflows.validate_api_key(api_key)
+				if conn.execute(
+					'SELECT 1 FROM accounts WHERE ? IN (trim(access_token), trim(session), password) LIMIT 1',
+					(api_key,),
+				).fetchone():
+					raise ValueError('请使用模型 API Key，不能使用官网登录凭据')
+			current = conn.execute('SELECT api_key FROM model_sources WHERE base_url = ?', (base_url,)).fetchone()
+			if (current['api_key'] if current else None) != api_key:
+				conn.execute('DELETE FROM model_sources WHERE base_url = ?', (base_url,))
+				if api_key:
+					conn.execute("INSERT INTO model_sources (base_url, api_key, source_type) VALUES (?, ?, 'custom')",
+					             (base_url, api_key))
+			return True
+
+	def save_model_scan(
+		self, target: ModelTarget, source_type: str, status: str, *,
+		models: tuple[str, ...] = (), account_id: Optional[int] = None, error: Optional[str] = None,
+	) -> Optional[int]:
+		"""Compare only like-for-like successful catalogs. Return None for a superseded poll."""
+		url = target.base_url
+		now = _now()
+		changed = 0
+		with self._conn() as conn:
+			conn.execute('BEGIN IMMEDIATE')
+			old = conn.execute('SELECT * FROM model_sources WHERE base_url = ?', (url,)).fetchone()
+			if (old['api_key'] if old else None) != target.api_key or (
+				old['last_checked_at'] if old else None
+			) != target.last_checked_at:
+				return None
+			# The chosen account must still be enabled at this site after the network wait.
+			owner = next((a for a in target.accounts if a.id == account_id), None) if account_id else target.accounts[0]
+			row = conn.execute(
+				'SELECT base_url, chat_request_api_key FROM accounts WHERE id = ? AND enabled = 1', (owner.id,),
+			).fetchone() if owner else None
+			if not row or announcement_source_url(row['base_url']) != url:
+				return None
+			if source_type == 'gateway' and row['chat_request_api_key'] != owner.chat_request_api_key:
+				return None
+			if status != 'success':
+				# Keep the source and timestamp attached to the last usable list.
+				conn.execute(
+					'''INSERT INTO model_sources (base_url, source_type, account_id, status, last_checked_at, last_error)
+					   VALUES (?, ?, ?, ?, ?, ?)
+					   ON CONFLICT(base_url) DO UPDATE SET status = excluded.status,
+					       last_checked_at = excluded.last_checked_at, last_error = excluded.last_error''',
+					(url, source_type, account_id, status, now, error),
+				)
+				return 0
+			if not models:
+				raise ValueError('A successful model scan must contain a valid catalog')
+			current = set(models)
+			if old and old['last_success_at'] and old['source_type'] == source_type and old['account_id'] == account_id:
+				previous = set(json.loads(old['models']))
+				if current != previous:
+					conn.execute(
+						'''INSERT INTO model_changes (base_url, source_type, added, removed, detected_at)
+						   VALUES (?, ?, ?, ?, ?)''',
+						(url, source_type, json.dumps(sorted(current - previous)), json.dumps(sorted(previous - current)), now),
+					)
+					changed = 1
+			conn.execute(
+				'''INSERT INTO model_sources (base_url, source_type, account_id, status, models, last_checked_at, last_success_at)
+				   VALUES (?, ?, ?, 'success', ?, ?, ?)
+				   ON CONFLICT(base_url) DO UPDATE SET source_type = excluded.source_type,
+				       account_id = excluded.account_id, status = 'success', models = excluded.models,
+				       last_checked_at = excluded.last_checked_at, last_success_at = excluded.last_success_at, last_error = NULL''',
+				(url, source_type, account_id, json.dumps(sorted(current)), now, now),
+			)
+		return changed
+
+	def model_snapshot(self) -> dict:
+		"""Only local, non-secret fields. Show newly added sites even before the next poll."""
+		with self._conn() as conn:
+			conn.execute('BEGIN')
+			enabled = {}
+			for row in conn.execute("SELECT base_url, enabled FROM accounts WHERE base_url != '' ORDER BY id"):
+				url = announcement_source_url(row['base_url'])
+				enabled[url] = enabled.get(url, False) or bool(row['enabled'])
+			saved = {r['base_url']: dict(r) for r in conn.execute(
+				'''SELECT s.base_url, s.source_type, s.status, s.models, s.last_checked_at, s.last_success_at,
+				          s.last_error, s.api_key IS NOT NULL AS has_custom_key, a.name AS account_name, a.base_url AS account_url
+				   FROM model_sources s LEFT JOIN accounts a ON s.account_id = a.id''',
+			)}
+			items = [dict(r) for r in conn.execute(
+				'''SELECT id, base_url, source_type, added, removed, detected_at, read_at IS NOT NULL AS is_read
+				   FROM model_changes WHERE read_at IS NULL OR id IN
+				   (SELECT id FROM model_changes ORDER BY id DESC LIMIT 100) ORDER BY id DESC''',
+			)]
+		sources = []
+		for url, active in enabled.items():
+			source = saved.get(url) or dict(
+				base_url=url, source_type='unknown', status='pending', models='[]', last_checked_at=None,
+				last_success_at=None, last_error=None, has_custom_key=False, account_name=None,
+			)
+			source['models'] = json.loads(source['models'])
+			source['has_custom_key'] = bool(source['has_custom_key'])
+			owner_url = source.pop('account_url', None)
+			if owner_url and announcement_source_url(owner_url) != url:
+				source['account_name'] = None
+			if not active:
+				source.update(status='disabled', last_error=None)
+			sources.append(source)
+		for item in items:
+			item.update(added=json.loads(item['added']), removed=json.loads(item['removed']), is_read=bool(item['is_read']))
+		return {'sources': sources, 'items': items, 'unread_count': sum(not i['is_read'] for i in items)}
+
+	def mark_model_changes_read(self, change_id: Optional[int] = None) -> int:
+		with self._conn() as conn:
+			if change_id is None:
+				return conn.execute('UPDATE model_changes SET read_at = ? WHERE read_at IS NULL', (_now(),)).rowcount
+			return conn.execute(
+				'UPDATE model_changes SET read_at = COALESCE(read_at, ?) WHERE id = ?', (_now(), change_id),
+			).rowcount
+
 	def save_announcement_scan(
 		self,
 		base_url: str,
@@ -1405,7 +1713,7 @@ class AccountStore:
 		limit = max(1, min(int(limit), 500))
 		with self._conn() as conn:
 			conn.execute('BEGIN IMMEDIATE')
-			self._prune_orphaned_announcement_sites(conn)
+			self._prune_orphaned_sites(conn)
 			unread_count = conn.execute(
 				'SELECT COUNT(*) FROM announcements WHERE read_at IS NULL',
 			).fetchone()[0]

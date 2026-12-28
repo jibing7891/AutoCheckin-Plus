@@ -234,6 +234,87 @@ export interface AnnouncementCheckResult {
   unsupported: number
 }
 
+export interface ModelSource {
+  base_url: string
+  source_type: string
+  status: 'pending' | 'success' | 'error' | 'unsupported' | 'disabled' | 'needs_key'
+  models: string[]
+  last_checked_at: string | null
+  last_success_at: string | null
+  last_error: string | null
+  account_name: string | null
+  has_custom_key: boolean
+}
+
+export interface ModelChange {
+  id: number
+  base_url: string
+  source_type: string
+  added: string[]
+  removed: string[]
+  detected_at: string
+  is_read: boolean
+}
+
+export interface ModelSnapshot {
+  sources: ModelSource[]
+  items: ModelChange[]
+  unread_count: number
+  interval_minutes: number | null
+}
+
+export interface ModelCheckResult {
+  checked: number
+  new: number
+  failed: number
+  unsupported: number
+  needs_key: number
+}
+
+export interface TwelveZXTokenStatus {
+  id: number
+  name: string
+  status: number
+  expired_time: number | null
+  can_renew: boolean
+  reminder_due: boolean
+}
+
+export interface TwelveZXRenewalItem {
+  account_id: number
+  account_name: string
+  base_url: string
+  status: 'pending' | 'success' | 'error'
+  checked_at: string | null
+  error: string | null
+  balance: number | null
+  nearest_expiry_at: number | null
+  expiring_quota_24h: number | null
+  key_renew_locked: boolean | null
+  quota_renew_locked: boolean | null
+  tokens: TwelveZXTokenStatus[]
+  key_due_count: number
+  balance_due: boolean
+  reminder_due: boolean
+  auto_enabled: boolean
+  next_run_at: string | null
+  last_attempt_at: string | null
+  renewal_status: 'idle' | 'running' | 'needs_verification' | 'success' | 'partial' | 'error' | 'skipped'
+  renewal_message: string | null
+}
+
+export interface TwelveZXRenewalSnapshot {
+  items: TwelveZXRenewalItem[]
+  interval_hours: number | null
+  official_url: string
+}
+
+export interface TwelveZXRenewalCheckResult {
+  checked: number
+  due_count: number
+  failed: number
+}
+
 /** What a pasted credential turned out to be worth, checked while the form is still open.
  *
  *  `warning` is the reason phrased for whoever pasted it, and it is set whenever `ok` is
@@ -334,6 +415,23 @@ export const api = {
   checkAnnouncements: () => post<AnnouncementCheckResult>('/announcements/check'),
   markAnnouncementRead: (id: number) => post<{ marked_read: boolean }>(`/announcements/${id}/read`),
   markAllAnnouncementsRead: () => post<{ marked_read: number }>('/announcements/read-all'),
+  modelMonitor: () => request<ModelSnapshot>('/model-monitor'),
+  checkModels: (baseUrl?: string) => post<ModelCheckResult>('/model-monitor/check', { base_url: baseUrl }),
+  setModelKey: (baseUrl: string, key: string | null) =>
+    request<{ saved: boolean }>('/model-monitor/key', {
+      method: 'PUT',
+      body: JSON.stringify({ base_url: baseUrl, api_key: key }),
+    }),
+  markModelRead: (id: number) => post<{ marked_read: boolean }>(`/model-monitor/${id}/read`),
+  markAllModelsRead: () => post<{ marked_read: number }>('/model-monitor/read-all'),
+  twelveZXRenewal: () => request<TwelveZXRenewalSnapshot>('/12zx-renewal'),
+  checkTwelveZXRenewal: () => post<TwelveZXRenewalCheckResult>('/12zx-renewal/check'),
+  saveTwelveZXRenewalSettings: (id: number, enabled: boolean) =>
+    request<{ enabled: boolean }>(`/12zx-renewal/${id}/settings`, {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    }),
+  runTwelveZXRenewal: (id: number) => post<{ started: true }>(`/12zx-renewal/${id}/run`, { interactive: false }),
   createAccount: (input: AccountInput) => post<AccountSaved>('/accounts', input),
   updateAccount: (id: number, fields: Partial<AccountInput>) =>
     request<AccountSaved>(`/accounts/${id}`, { method: 'PUT', body: JSON.stringify(fields) }),
@@ -391,10 +489,10 @@ export const api = {
   checkInMany: (accountIds: number[]) => post<Record<string, Outcome>>('/check-in', { account_ids: accountIds }),
   probe: (baseUrl: string) => post<SiteInfo>('/probe', { base_url: baseUrl }),
   bootstrap: (id: number) => post<{ username: string }>(`/accounts/${id}/bootstrap`),
-  browserLogin: (id: number, headless = false) =>
+  browserLogin: (id: number, headless = false, setPassword = true) =>
     post<{ session_stored: boolean; username: string | null; warning?: string }>(
       `/accounts/${id}/browser-login`,
-      { headless, set_password: true },
+      { headless, set_password: setPassword },
     ),
 
   /** Load an exported IdP session into an OAuth account's browser profile — the

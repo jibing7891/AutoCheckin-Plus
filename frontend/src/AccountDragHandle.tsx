@@ -31,6 +31,7 @@ export default function AccountDragHandle({ account, onMove }: AccountDragHandle
     const { currentTarget: handle, pointerId, clientY: startY } = event
     const { rows, from } = rowsFor(handle)
     const toolbar = document.querySelector('[data-account-toolbar]')
+    const bottomBar = document.querySelector('.panel-batch-bar')
     let x = event.clientX
     let y = startY
     let moving = false
@@ -44,8 +45,9 @@ export default function AccountDragHandle({ account, onMove }: AccountDragHandle
 
     function draw() {
       frame = 0
-      const top = toolbar?.getBoundingClientRect().bottom ?? 0
-      const speed = Math.min(0, y - top - 40) || Math.max(0, y - window.innerHeight + 48)
+      const top = Math.max(0, toolbar?.getBoundingClientRect().bottom ?? 0)
+      const edge = window.innerHeight - (bottomBar?.getBoundingClientRect().height ?? 0)
+      const speed = Math.min(0, y - top - 40) || Math.max(0, y - edge + 40)
       if (speed) {
         const previous = window.scrollY
         window.scrollBy(0, Math.max(-16, Math.min(16, speed / 3)))
@@ -118,7 +120,7 @@ export default function AccountDragHandle({ account, onMove }: AccountDragHandle
         aria-label={`调整「${account.name}」的位置`}
         aria-keyshortcuts="ArrowUp ArrowDown"
         title="上下拖动排序，也可用 ↑ ↓ 移动"
-        className="-mx-1 grid h-8 w-7 shrink-0 cursor-grab touch-none select-none place-items-center rounded-small text-default-400 outline-none hover:bg-default-100 hover:text-foreground focus-visible:ring-2 focus-visible:ring-focus active:cursor-grabbing active:text-primary lg:w-6"
+        className="-mx-1 grid h-10 w-10 shrink-0 cursor-grab touch-none select-none place-items-center rounded-small text-default-400 outline-none hover:bg-default-100 hover:text-foreground focus-visible:ring-2 focus-visible:ring-focus active:cursor-grabbing active:text-primary lg:h-8 lg:w-6"
         onPointerDown={startDrag}
         onMouseDown={(event) => event.stopPropagation()}
         onClick={(event) => event.stopPropagation()}

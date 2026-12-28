@@ -360,24 +360,38 @@ def test_browser_login_stores_the_session_then_bootstraps(client, store, service
 	assert (saved.session, saved.api_user) == ('fresh-session', '4242')
 
 
+def test_hiyo_github_browser_login_uses_manual_confirmation_service(client, store, service):
+	account = store.create(name='Hiyo GitHub', base_url='https://free.hiyo.top', login_method='github')
+	service.hiyo_browser_login = AsyncMock(
+		return_value=CredentialCheck(True, kind='github', api_user='42', username='member'),
+	)
+
+	response = client.post(f'/api/accounts/{account.id}/browser-login', json={'headless': False, 'set_password': False})
+
+	assert response.status_code == 200
+	assert response.json() == {'session_stored': True, 'username': 'member', 'warning': None}
+	service.hiyo_browser_login.assert_awaited_once_with(account.id)
+	service.bootstrap.assert_not_awaited()
+
+
 @pytest.mark.parametrize('headless', [False, True])
 def test_penguin_browser_login_verifies_without_bootstrap(client, store, service, monkeypatch, headless):
 	from panel import penguin
 
 	account = store.create(
-		name='penguin-demo', base_url='https://go.penguin.ooo',
+		name='Penguin209', base_url='https://go.penguin.ooo',
 		username='user@example.test', password='saved-password',
 	)
 	monkeypatch.setattr(penguin, 'matches_site', lambda _base_url: True)
 	service.penguin_browser_login = AsyncMock(
-		return_value=CredentialCheck(True, kind='password', username='penguin-demo', api_user='penguin-user-7'),
+		return_value=CredentialCheck(True, kind='password', username='Penguin209', api_user='penguin-user-7'),
 	)
 
 	response = client.post(f'/api/accounts/{account.id}/browser-login', json={'headless': headless})
 
 	assert response.status_code == 200
 	assert response.json() == {
-		'session_stored': True, 'username': 'penguin-demo', 'warning': None,
+		'session_stored': True, 'username': 'Penguin209', 'warning': None,
 	}
 	service.penguin_browser_login.assert_awaited_once_with(account.id, headless=headless)
 	service.bootstrap.assert_not_awaited()

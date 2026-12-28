@@ -13,8 +13,8 @@ Env vars (read at startup):
                       an authenticated reverse proxy or private network.
   PANEL_ALLOWED_ORIGINS — comma-separated exact public origins for a reverse proxy
                       (e.g. https://panel.example); forwarded Host headers are not trusted.
-  PANEL_SCHEDULER   — "0" to disable the daily auto check-in loop
-  CHECKIN_PROXY_URL — optional proxy for browser login and supported HTTP requests
+  PANEL_SCHEDULER   — "0" to disable scheduled jobs, including 12ZX renewals
+  CHECKIN_PROXY_URL — proxy for the browser login (default http://127.0.0.1:7897)
 
 Usage:
   .venv\\Scripts\\python.exe run.py
@@ -53,7 +53,7 @@ def main():
 	host = os.getenv('PANEL_HOST', '127.0.0.1')
 	print(f'[PANEL] Starting on http://{host}:{port}')
 	print(f'[PANEL] DB: {_SANDBOX.db_path}')
-	print(f'[PANEL] Scheduler: {"on (check-in and announcement checks every 15 min)" if scheduler_on else "off"}')
+	print(f'[PANEL] Scheduler: {"on (check-in, announcements and model catalogs every 15 min; 12ZX checks and opt-in renewals every 6 hours)" if scheduler_on else "off"}')
 	if _SANDBOX.loopback_patched:
 		print('[PANEL] Loopback is intercepted on this machine; using an authenticated socketpair')
 	uvicorn.run(app, host=host, port=port, log_level='info')

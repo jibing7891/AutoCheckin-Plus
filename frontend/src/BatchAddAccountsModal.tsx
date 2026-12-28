@@ -16,7 +16,7 @@ import {
 import { api, type Account, type LoginMethod, type Mechanism } from './api'
 import { FIELD } from './AccountForm'
 import { insertTabAtSelection, normalizeBatchBaseUrl, parseBatchAccounts } from './batchAccounts'
-import { isStellaisle } from './checkinDisplay'
+import { isHiyoGitHub, isStellaisle } from './checkinDisplay'
 import { EyeIcon, EyeOffIcon } from './icons'
 import './BatchAddAccountsModal.css'
 
@@ -81,9 +81,11 @@ export default function BatchAddAccountsModal({
   const [baseUrl, setBaseUrl] = useState('')
   const [selectedMethod, setMethod] = useState<LoginMethod>('password')
   const [selectedMechanism, setMechanism] = useState<Mechanism>('auto')
-  const stellaisle = isStellaisle(normalizeBatchBaseUrl(baseUrl) ?? '')
+  const normalizedUrl = normalizeBatchBaseUrl(baseUrl) ?? ''
+  const stellaisle = isStellaisle(normalizedUrl)
   const method = stellaisle ? 'password' : selectedMethod
-  const mechanism = stellaisle ? 'auto' : selectedMechanism
+  const hiyoGitHub = isHiyoGitHub(normalizedUrl, method)
+  const mechanism = stellaisle || hiyoGitHub ? 'auto' : selectedMechanism
   const [checkinAfter, setCheckinAfter] = useState('')
   const [namePrefix, setNamePrefix] = useState('')
   const [appendUsernameSuffix, setAppendUsernameSuffix] = useState(true)
@@ -224,7 +226,9 @@ export default function BatchAddAccountsModal({
         <ModalHeader className="pb-2">批量添加同站账号</ModalHeader>
         <ModalBody className="gap-4 overflow-y-auto py-2">
           <p className="text-sm text-default-500">
-            网站地址、登录方式、签到机制和开放时间对本批账号共用。可设置名称前缀和共用密码，再逐行填写各账号不同的部分。
+            {hiyoGitHub
+              ? 'Hiyo Free 的 GitHub 账号共用网站地址和开放时间。各账号分别授权，无需在面板中填写密码。'
+              : '网站地址、登录方式、签到机制和开放时间对本批账号共用。可设置名称前缀和共用密码，再逐行填写各账号不同的部分。'}
           </p>
           <Input
             label="网站地址"
@@ -301,7 +305,7 @@ export default function BatchAddAccountsModal({
               />
             )}
           </div>
-          {!stellaisle && <Select
+          {!stellaisle && !hiyoGitHub && <Select
             label="签到方式（本批共用）"
             labelPlacement="outside"
             selectedKeys={[mechanism]}
@@ -349,6 +353,7 @@ export default function BatchAddAccountsModal({
               <p className="break-words text-xs text-default-500">
                 {method === 'access_token'
                   ? '访问令牌行可省略刷新令牌。'
+                  : hiyoGitHub ? '每行只填名称。添加后逐个点「签到」并在窗口中完成 GitHub 授权，定时签到会沿用登录状态。'
                   : '每行只填名称，添加后分别完成浏览器登录。'}
               </p>
             )}

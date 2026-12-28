@@ -243,7 +243,7 @@ def main() -> int:
 
 	print(f'[DESK] Panel on http://{host}:{port}')
 	print(f'[DESK] DB: {_SANDBOX.db_path}')
-	print(f'[DESK] Scheduler: {"on (check-in every 30 min, announcements every 15 min)" if scheduler_on else "off"}')
+	print(f'[DESK] Scheduler: {"on (check-in every 30 min, announcements and models every 15 min; 12ZX checks and opt-in renewals every 6 hours)" if scheduler_on else "off"}')
 	threading.Thread(target=_serve, args=(app, host, port), daemon=True).start()
 
 	if _SANDBOX.chromium is None:

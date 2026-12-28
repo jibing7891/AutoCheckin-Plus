@@ -59,6 +59,10 @@ def dashboard_path(base_url: str) -> str:
 	return DASHBOARD_PATH
 
 
+def is_hiyo_site(base_url: str) -> bool:
+	return is_https_root(base_url) and dashboard_path(base_url) == HIYO_PATH
+
+
 def _hiyo_status(data: dict) -> dict:
 	# Hiyo uses the same button for the daily check-in and extra spending rewards.
 	# can_claim alone can still be true after the daily reward was collected.
@@ -158,16 +162,58 @@ async def verify_access_token(base_url: str, token: str, *, dashboard: bool = Fa
 
 
 async def _read_balance(client: httpx.AsyncClient, token: str) -> float | None:
+	profile = await _read_profile(client, token)
+	if profile is None:
+		return None
+	balance = profile.get('balance')
+	return float(balance) if type(balance) in (int, float) and math.isfinite(balance) else None
+
+
+async def _read_profile(client: httpx.AsyncClient, token: str) -> dict | None:
+	"""Read the authenticated identity and balance payload without performing a claim."""
 	try:
 		response = await client.get(
 			f'{sub2api.API}/auth/me', headers={'Authorization': f'Bearer {token}'}, follow_redirects=False,
 		)
 		_guard(response)
-		data = _accepted(response) or {}
-		balance = data.get('balance')
-		return float(balance) if type(balance) in (int, float) and math.isfinite(balance) else None
-	except (httpx.HTTPError, ValueError, OverflowError):
+		return _accepted(response)
+	except (httpx.HTTPError, ValueError):
 		return None
+
+
+async def read_identity(base_url: str, token: str) -> dict | None:
+	if not is_https_root(base_url) or not isinstance(token, str) or not token.strip():
+		return None
+	try:
+		async with sub2api._client(base_url) as client:
+			return await _read_profile(client, token)
+	except (httpx.HTTPError, ValueError):
+		return None
+
+
+def identity_error(login: Login, profile: dict | None) -> str | None:
+	"""Reject a Hiyo token that does not identify the account saved in the panel."""
+	if not isinstance(profile, dict):
+		return 'Hiyo Free 未能读取登录账号身份，请重新完成 GitHub 授权'
+	user = profile.get('user') if isinstance(profile.get('user'), dict) else profile
+	user_id = user.get('id') or profile.get('user_id')
+	if user_id is not None:
+		user_id = str(user_id)
+	if not user_id:
+		identity_match = sub2api._login_identity_match(login.username, profile)
+		if identity_match is not True:
+			return 'Hiyo Free 未返回可核对的账号 ID 或邮箱，请重新完成 GitHub 授权'
+	if login.api_user and (not user_id or str(login.api_user) != user_id):
+		identity_match = sub2api._login_identity_match(login.username, profile)
+		if identity_match is not True:
+			return 'Hiyo Free 当前授权账号与已保存账号不一致，请重新核对 GitHub 授权'
+	if login.username:
+		identity_match = sub2api._login_identity_match(login.username, profile)
+		if identity_match is False:
+			return 'Hiyo Free 当前授权邮箱或用户名与已保存账号不一致'
+		if identity_match is None and not (login.api_user and user_id and str(login.api_user) == user_id):
+			return 'Hiyo Free 未返回可核对的邮箱或用户名，请清空可选身份字段后重试'
+	return None
 
 
 async def account_balance(base_url: str, token: str | None) -> float | None:
@@ -182,10 +228,24 @@ async def read_balance(login: Login) -> Outcome:
 	credentials = Outcome(False, access_token=login.access_token, session=login.session, api_user=login.api_user)
 	if not is_https_root(login.base_url):
 		return replace(credentials, error='余额查询需要网站的 HTTPS 根地址')
+	is_hiyo = dashboard_path(login.base_url) == HIYO_PATH
 	try:
 		async with sub2api._client(login.base_url) as client:
 			if credentials.access_token:
-				quota = await _read_balance(client, credentials.access_token)
+				profile = await _read_profile(client, credentials.access_token) if is_hiyo else None
+				if is_hiyo:
+					identity = identity_error(login, profile)
+					if identity:
+						return replace(credentials, error=identity)
+					user = profile.get('user') if isinstance(profile.get('user'), dict) else profile
+					user_id = user.get('id') or profile.get('user_id')
+					if user_id is not None:
+						credentials.api_user = str(user_id)
+					credentials.username = user.get('username') or user.get('email')
+					balance = profile.get('balance')
+					quota = float(balance) if type(balance) in (int, float) and math.isfinite(balance) else None
+				else:
+					quota = await _read_balance(client, credentials.access_token)
 				if quota is not None:
 					return replace(credentials, success=True, after_quota=quota)
 
@@ -200,8 +260,29 @@ async def read_balance(login: Login) -> Outcome:
 					fresh = _accepted(response)
 					if fresh is None:
 						return replace(credentials, error=f'站点刷新登录状态失败（HTTP {response.status_code}）')
-					_adopt(credentials, fresh)
-					quota = await _read_balance(client, credentials.access_token)
+					if is_hiyo:
+						try:
+							sub2api._validate_login_identity(login.username, fresh)
+						except ValueError as exc:
+							return replace(credentials, error=str(exc))
+					_adopt(
+						credentials, fresh,
+						expected_username=login.username if is_hiyo else None,
+					)
+					profile = await _read_profile(client, credentials.access_token) if is_hiyo else None
+					if is_hiyo:
+						identity = identity_error(login, profile)
+						if identity:
+							return replace(credentials, error=identity)
+						user = profile.get('user') if isinstance(profile.get('user'), dict) else profile
+						user_id = user.get('id') or profile.get('user_id')
+						if user_id is not None:
+							credentials.api_user = str(user_id)
+						credentials.username = user.get('username') or user.get('email')
+						balance = profile.get('balance')
+						quota = float(balance) if type(balance) in (int, float) and math.isfinite(balance) else None
+					else:
+						quota = await _read_balance(client, credentials.access_token)
 					if quota is not None:
 						return replace(credentials, success=True, after_quota=quota)
 
@@ -269,7 +350,15 @@ async def _authenticated_status(
 			fresh = _accepted(response)
 			if fresh is None:
 				raise _SiteError(f'站点刷新登录状态失败（HTTP {response.status_code}）')
-			_adopt(credentials, fresh)
+			if status_path == HIYO_PATH:
+				try:
+					sub2api._validate_login_identity(login.username, fresh)
+				except ValueError as exc:
+					raise _SiteError(str(exc)) from exc
+			_adopt(
+				credentials, fresh,
+				expected_username=login.username if status_path == HIYO_PATH else None,
+			)
 			status = await _read_status(
 				client, credentials.access_token, dashboard, status_path=status_path,
 				status_params=status_params, redeem_checkin=redeem_checkin,
@@ -376,6 +465,16 @@ async def check_in(
 				status_path=status_path, status_params=status_params,
 				redeem_checkin=redeem_checkin,
 			)
+			if status_path == HIYO_PATH:
+				profile = await _read_profile(client, credentials.access_token or '')
+				identity = identity_error(login, profile)
+				if identity:
+					return replace(credentials, error=identity)
+				user = profile.get('user') if isinstance(profile.get('user'), dict) else profile
+				user_id = user.get('id') or profile.get('user_id')
+				if user_id is not None:
+					credentials.api_user = str(user_id)
+					credentials.username = user.get('username') or user.get('email')
 			before = status.get('free_balance')
 			if before is None:
 				before = status.get('balance')

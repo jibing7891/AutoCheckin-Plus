@@ -36,6 +36,12 @@ class FakePage:
 		if 'clear' in expression:
 			self.storage.clear()
 			return None
+		if 'auth_token' in expression:
+			return {
+				'access_token': self.storage.get('auth_token'),
+				'refresh_token': self.storage.get('refresh_token'),
+				'auth_user': self.storage.get('auth_user'),
+			}
 		return json.loads(self.storage.get('user') or 'null')
 
 
@@ -227,6 +233,72 @@ async def test_body_only_oauth_login_returns_the_fresh_bearer(body_login):
 	assert context.closed
 
 
+
+async def test_hiyo_callback_poll_reads_tokens_from_exact_origin_local_storage_without_clicking_terms(
+	browser, monkeypatch,
+):
+	context, _, clicks = browser
+	page_loads = []
+	async def goto_login(page, base_url, texts, **kwargs):
+		page_loads.append(base_url)
+		page.url = base_url + '/login'
+		if len(page_loads) == 2:  # site visit after the stale SPA state was cleared
+			page.storage.update({
+				'auth_token': 'hiyo-access',
+				'refresh_token': 'hiyo-refresh',
+				'auth_user': json.dumps({'id': 42, 'username': 'member'}),
+			})
+	polls = []
+	async def local_auth(ctx):
+		polls.append(ctx.pages[0].url)
+		return bl.BrowserLogin(
+			'', {'id': 42, 'username': 'member'}, 'hiyo-access', 'hiyo-refresh',
+		) if ctx.pages[0].storage.get('auth_token') == 'hiyo-access' else None
+
+	monkeypatch.setattr(bl, '_goto_login', goto_login)
+	monkeypatch.setattr(bl, '_hiyo_local_auth', local_auth)
+	found = await bl.browser_login(
+		base_url='https://free.hiyo.top', provider='github', account_name='A',
+		headless=False, manual_confirmation=True,
+	)
+	assert found.access_token == 'hiyo-access'
+	assert found.refresh_token == 'hiyo-refresh'
+	assert found.user == {'id': 42, 'username': 'member'}
+	assert page_loads == ['https://free.hiyo.top'] * 2
+	assert polls == ['https://free.hiyo.top/login']
+	assert not clicks, 'manual Hiyo mode must leave agreement and provider buttons to the owner'
+	assert context.closed
+
+
+async def test_hiyo_local_auth_reads_only_same_origin_stored_tokens():
+	page = FakePage(
+		url='https://free.hiyo.top/auth/callback',
+		storage={
+			'auth_token': 'hiyo-access', 'refresh_token': 'hiyo-refresh',
+			'auth_user': json.dumps({'id': 42, 'username': 'member'}),
+		},
+	)
+	login = await bl._hiyo_local_auth(FakeContext([], [page]))
+	assert login == bl.BrowserLogin('', {'id': 42, 'username': 'member'}, 'hiyo-access', 'hiyo-refresh')
+
+
+async def test_hiyo_local_auth_reads_callback_fragment_only_on_hiyo_origin():
+	page = FakePage(
+		url='https://free.hiyo.top/auth/callback#access_token=fragment-access&refresh_token=fragment-refresh',
+	)
+	login = await bl._hiyo_local_auth(FakeContext([], [page]))
+	assert login == bl.BrowserLogin('', {}, 'fragment-access', 'fragment-refresh')
+
+
+async def test_hiyo_local_auth_ignores_lookalike_page_origin():
+	page = FakePage(
+		url='https://free.hiyo.top.example.test/auth/callback',
+		storage={'auth_token': 'attacker-token', 'auth_user': json.dumps({'id': 99})},
+	)
+	context = FakeContext([], [page])
+	assert await bl._hiyo_local_auth(context) is None
+
+
 @pytest.mark.parametrize('path', ['/api/user/login', '/api/oauth/github/callback'])
 async def test_body_bearer_is_not_prefixed_twice(body_login, path):
 	_, _, responses = body_login
@@ -253,6 +325,8 @@ async def test_body_token_without_embedded_user_preserves_cookie_login(body_logi
 @pytest.mark.parametrize('url', [
 	'https://github.com/api/oauth/github', 'https://site.test.evil.test/api/oauth/github',
 	'http://site.test/api/oauth/github', 'https://site.test:444/api/oauth/github',
+	'https://site.test/api/v1/auth/oauth/github/callback',
+	'https://free.hiyo.top.example.test/api/v1/auth/oauth/github/callback',
 	SITE + '/api/user/self', SITE + '/api/oauth/linuxdo', SITE + '/api/oauth/github/other',
 ])
 async def test_unrelated_response_tokens_are_not_even_read(body_login, url):

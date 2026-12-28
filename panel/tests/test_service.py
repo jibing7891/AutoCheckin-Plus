@@ -110,6 +110,67 @@ async def test_balance_refresh_updates_only_the_saved_quota(service, store, stub
 	)
 
 
+async def test_hiyo_github_checkin_uses_visible_oauth_then_native_daily_claim(service, store, stub, monkeypatch):
+	from panel import browser_login, sub2api_calendar
+
+	_, box = stub
+	box['site'] = newapi.SiteInfo(
+		base_url='https://free.hiyo.top', backend='sub2api_dashboard',
+		checkin_path='/api/v1/checkin', status_path='/api/v1/checkin',
+	)
+	account = store.create(
+		name='Hiyo GitHub', base_url='https://free.hiyo.top', login_method='github',
+		username='member@example.test', password='legacy-password',
+	)
+	login_calls = []
+
+	async def browser_hop(**kwargs):
+		login_calls.append(kwargs)
+		return browser_login.BrowserLogin(
+			'', {'id': 42, 'username': 'member'}, 'hiyo-access', 'hiyo-refresh',
+		)
+
+	async def identity(base_url, token):
+		assert (base_url, token) == ('https://free.hiyo.top', 'hiyo-access')
+		return {'id': 42, 'username': 'member', 'email': 'member@example.test', 'balance': 12}
+
+	async def claim(login, *, dashboard, turnstile_enabled):
+		assert dashboard and not turnstile_enabled
+		assert (login.access_token, login.session, login.api_user) == ('hiyo-access', 'hiyo-refresh', '42')
+		return newapi.Outcome(True, checked_in=True, after_quota=15, access_token=login.access_token, session=login.session, api_user='42')
+
+	monkeypatch.setattr(browser_login, 'browser_login', browser_hop)
+	monkeypatch.setattr(sub2api_calendar, 'read_identity', identity)
+	monkeypatch.setattr(sub2api_calendar, 'check_in', claim)
+
+	result = await service.check_in(account.id, interactive=True)
+
+	saved = store.get(account.id)
+	assert result.success and result.checked_in
+	assert login_calls == [{
+		'base_url': 'https://free.hiyo.top', 'provider': 'github', 'account_name': 'Hiyo GitHub',
+		'headless': False, 'manual_confirmation': True,
+	}]
+	assert (saved.access_token, saved.session, saved.api_user, saved.username) == (
+		'hiyo-access', 'hiyo-refresh', '42', 'member@example.test',
+	)
+	assert not saved.has_password
+
+
+async def test_hiyo_github_scheduled_check_does_not_open_an_unapproved_oauth_window(service, store, stub, monkeypatch):
+	_, box = stub
+	box['site'] = newapi.SiteInfo(
+		base_url='https://free.hiyo.top', backend='sub2api_dashboard',
+		checkin_path='/api/v1/checkin', status_path='/api/v1/checkin',
+	)
+	account = store.create(name='Hiyo GitHub', base_url='https://free.hiyo.top', login_method='github')
+
+	result = await service.check_in(account.id)
+
+	assert not result.success and '点击「签到」' in result.error
+	assert not store.get(account.id).access_token
+
+
 async def test_balance_refresh_persists_password_login_tokens(service, store, stub, monkeypatch):
 	account = store.create(
 		name='TurboRouter', base_url='https://router.test', username='alice', password='pw',
@@ -138,7 +199,7 @@ async def test_penguin_balance_refresh_uses_its_browser_adapter(service, store, 
 	_, box = stub
 	box['site'] = penguin.site_info('https://go.penguin.ooo')
 	account = store.create(
-		name='penguin-demo', base_url='https://go.penguin.ooo',
+		name='Penguin209', base_url='https://go.penguin.ooo',
 		username='penguin@example.test', password='private-pass',
 	)
 	calls = []

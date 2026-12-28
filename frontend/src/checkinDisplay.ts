@@ -1,9 +1,30 @@
 import type { Account, LoginMethod, Outcome } from './api'
 
+export function isHiyoGitHub(baseUrl: string, method: LoginMethod): boolean {
+  return method === 'github' && /^https:\/\/free\.hiyo\.top(?::443)?\/?$/i.test(baseUrl)
+}
+
+export function loginControls(account: Account) {
+  // Hiyo's GitHub profile is independent of any site password left from a previous method.
+  if (isHiyoGitHub(account.base_url, account.login_method)) {
+    return { browser: true, inject: false, bootstrap: false, passwordMark: false }
+  }
+  const passwordMark = Boolean(account.username && account.has_password)
+  const canSetUp = !isStellaisle(account.base_url) && !passwordMark
+  const inject = canSetUp && (account.login_method === 'linuxdo' || account.login_method === 'github')
+  const penguin = account.login_method === 'password'
+    && account.base_url.replace(/\/+$/, '') === 'https://go.penguin.ooo' && account.has_password
+  return { browser: inject || penguin, inject, bootstrap: canSetUp && account.has_session, passwordMark }
+}
+
 // Accounts have their saved URL but no probe result. Match the same two pages as the backend.
 export function isStellaisle(baseUrl: string): boolean {
   const match = /^https:\/\/token\.stellaisle\.com(?::443)?(\/.*)?$/i.exec(baseUrl)
   return !!match && ['', '/', '/start', '/start/'].includes(match[1] ?? '')
+}
+
+export function isZiroSite(baseUrl: string): boolean {
+  return /^https:\/\/ziro\.bot\.cd(?::443)?(?:\/console)?\/?$/i.test(baseUrl)
 }
 
 // A pre-existing login choice can be kept on a rename without offering it to new accounts.

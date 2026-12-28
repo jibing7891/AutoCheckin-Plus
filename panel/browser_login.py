@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from panel.vendor.utils.browser import (
 	launch_login_context,
@@ -39,6 +39,7 @@ class BrowserLogin:
 	credential: str  # empty when the successful login returned only a body token
 	user: dict
 	access_token: Optional[str] = None  # Authorization value won by this hop only
+	refresh_token: Optional[str] = None  # Sub2API-family body token, when the OAuth callback returned one
 
 
 @dataclass
@@ -279,7 +280,9 @@ def _selectors(texts) -> tuple[str, ...]:
 	return tuple(f'{tag}:has-text("{t}")' for t in texts for tag in ('button', 'a'))
 
 
-async def _unblock_login(page, texts, timeout_ms: int = BUTTON_TIMEOUT_MS) -> None:
+async def _unblock_login(
+	page, texts, timeout_ms: int = BUTTON_TIMEOUT_MS, *, accept_terms: bool = True, close_popups: bool = True,
+) -> None:
 	"""Get one of `texts` into a clickable state, or give up quietly.
 
 	Covers the four ways a login page is not ready. It is still empty at `domcontentloaded`
@@ -321,8 +324,10 @@ async def _unblock_login(page, texts, timeout_ms: int = BUTTON_TIMEOUT_MS) -> No
 				return
 		else:
 			steady = 0
-			await _accept_terms(page)
-			await dismiss_popups(page)
+			if accept_terms:
+				await _accept_terms(page)
+			if close_popups:
+				await dismiss_popups(page)
 		await asyncio.sleep(0.5)
 
 
@@ -493,7 +498,9 @@ async def _wait_for_rendered(page, texts, timeout_ms: int = BUTTON_TIMEOUT_MS) -
 		pass
 
 
-async def _click_first(page, texts, timeout_ms: int = BUTTON_TIMEOUT_MS) -> bool:
+async def _click_first(
+	page, texts, timeout_ms: int = BUTTON_TIMEOUT_MS, *, accept_terms: bool = True, close_popups: bool = True,
+) -> bool:
 	"""Click the first of `texts` that is there, in priority order (buttons before links).
 
 	Playwright's click waits for the element to become enabled on its own, which covers
@@ -523,8 +530,10 @@ async def _click_first(page, texts, timeout_ms: int = BUTTON_TIMEOUT_MS) -> bool
 				continue
 		if time.monotonic() >= deadline:
 			return False
-		await dismiss_popups(page)
-		await _accept_terms(page)
+		if close_popups:
+			await dismiss_popups(page)
+		if accept_terms:
+			await _accept_terms(page)
 		await asyncio.sleep(0.5)
 
 
@@ -632,6 +641,67 @@ async def _logged_in(context, base_url: str, root: str) -> Optional[tuple[str, d
 	# pre-login state cookie (668 vs 400 chars on agentrouter). Revisit if a fork
 	# starts issuing same-length cookies for both.
 	return (max(sessions, key=len), user) if sessions and user else None
+
+
+def _hiyo_site_page(value: str) -> bool:
+	"""Accept token-bearing pages only on Hiyo's exact HTTPS origin."""
+	try:
+		url = urlsplit(value)
+		return (
+			url.scheme == 'https' and (url.hostname or '').lower() == 'free.hiyo.top'
+			and url.port in (None, 443) and not url.username and not url.password
+		)
+	except (ValueError, TypeError):
+		return False
+
+
+async def _hiyo_local_auth(context) -> Optional[BrowserLogin]:
+	"""Read the auth tokens the official Hiyo callback stores in its same-origin SPA.
+
+	Hiyo's callback redirects to `/auth/callback#access_token=...`; its SPA then stores the
+	access token, refresh token and serialized user in localStorage. The other forks use a
+	session cookie or a response body, so this route is deliberately limited to Hiyo pages.
+	"""
+	for page in context.pages:
+		if not _hiyo_site_page(page.url):
+			continue
+		try:
+			stored = await page.evaluate("""() => ({
+				access_token: localStorage.getItem('auth_token'),
+				refresh_token: localStorage.getItem('refresh_token'),
+				auth_user: localStorage.getItem('auth_user')
+			})""")
+		except Exception:  # transient navigation before the same-origin SPA is ready
+			stored = None
+		if not isinstance(stored, dict):
+			stored = {}
+		access = stored.get('access_token')
+		refresh = stored.get('refresh_token')
+		fragment = parse_qs(urlsplit(page.url).fragment)
+		if not isinstance(access, str) or not access.strip():
+			values = fragment.get('access_token', [])
+			access = values[0] if values else None
+		if not isinstance(refresh, str) or not refresh.strip():
+			values = fragment.get('refresh_token', [])
+			refresh = values[0] if values else None
+		if not isinstance(access, str) or not access.strip():
+			continue
+		access = access.strip()
+		if access.lower().startswith('bearer '):
+			access = access[7:].strip()
+		user = stored.get('auth_user')
+		if isinstance(user, str):
+			try:
+				user = json.loads(user)
+			except (TypeError, ValueError):
+				user = None
+		if not isinstance(user, dict):
+			user = {}
+		return BrowserLogin(
+			'', user, access,
+			refresh.strip() if isinstance(refresh, str) and refresh.strip() else None,
+		)
+	return None
 
 
 async def _forget_site(context, root: str) -> list[dict]:
@@ -1158,7 +1228,7 @@ async def browser_visit(
 
 async def browser_login(
 	*, base_url: str, provider: str, account_name: str, headless: bool = False, _context=None,
-	_timeout_s: Optional[float] = None,
+	_timeout_s: Optional[float] = None, manual_confirmation: bool = False,
 ) -> BrowserLogin:
 	"""Log in within one budget, including launch, navigation and in-page API waits.
 
@@ -1173,6 +1243,7 @@ async def browser_login(
 			return await _browser_login(
 				base_url=base_url, provider=provider, account_name=account_name,
 				headless=headless, _context=_context, _progress=progress,
+				manual_confirmation=manual_confirmation,
 			)
 	except TimeoutError as e:
 		if not budget.expired():
@@ -1181,7 +1252,8 @@ async def browser_login(
 
 
 async def _browser_login(
-	*, base_url: str, provider: str, account_name: str, headless: bool = False, _context=None, _progress=None
+	*, base_url: str, provider: str, account_name: str, headless: bool = False, _context=None, _progress=None,
+	manual_confirmation: bool = False,
 ) -> BrowserLogin:
 	"""Log in through `provider`; return the credential to keep and the user behind it.
 
@@ -1214,11 +1286,23 @@ async def _browser_login(
 	won = False
 	responses = []
 	token = None
+	refresh_token = None
 	token_user = {}
 	listening = False
 	target = urlsplit(base_url)
+	is_hiyo_target = (
+		provider == 'github' and target.scheme == 'https'
+		and (target.hostname or '').lower() == 'free.hiyo.top'
+		and target.port in (None, 443) and target.path in ('', '/')
+		and not target.username and not target.password and not target.query and not target.fragment
+	)
 	paths = (f'{target.path}/api/user/login', f'{target.path}/api/oauth/{provider}',
 		f'{target.path}/api/oauth/{provider}/callback')
+	if is_hiyo_target:
+		paths += (
+			f'{target.path}/api/v1/auth/oauth/{provider}/callback',
+			f'{target.path}/api/v1/auth/oauth/{provider}/pending/exchange',
+		)
 
 	def origin(value):
 		port = value.port if value.port is not None else (443 if value.scheme == 'https' else 80)
@@ -1241,11 +1325,16 @@ async def _browser_login(
 		await _clear_cloudflare_state(context, IDP_HOSTS.get(provider, ()))
 		dropped = await _forget_site(context, root)
 		page = await context.new_page()
-		await prepare_browser_page(page)
+		# Hiyo's login card can put its agreement in a modal. The general popup guard would
+		# close unknown modals, and the generic login helper checks every visible box. For
+		# this opt-in path, leave the page untouched so the owner can read and confirm it.
+		if not manual_confirmation:
+			await prepare_browser_page(page)
 		progress['phase'] = '打开站点登录页'
 		await _goto_login(page, base_url, buttons)
 		progress['phase'] = '等待站点页面就绪'
-		await wait_for_waf_ready(page)
+		if not manual_confirmation:
+			await wait_for_waf_ready(page)
 		await _forget_spa_login(page, base_url, buttons)
 
 		# Twice, because the logout above can cost the OAuth button its own render. These SPAs
@@ -1260,15 +1349,18 @@ async def _browser_login(
 		progress['phase'] = '点击授权登录'
 		context.on('response', capture)
 		listening = True
-		for attempt in range(2):
-			await _unblock_login(page, buttons)  # render, tick the terms box, clear what covers it
-			if await _click_first(page, buttons):
-				break
-			if attempt == 0:
-				await _goto_login(page, base_url, buttons)
-				await wait_for_waf_ready(page)
+		if manual_confirmation:
+			progress['phase'] = '等待你阅读条款并完成 GitHub 授权'
 		else:
-			raise RuntimeError(await _why_no_button(page, buttons, provider))
+			for attempt in range(2):
+				await _unblock_login(page, buttons)
+				if await _click_first(page, buttons):
+					break
+				if attempt == 0:
+					await _goto_login(page, base_url, buttons)
+					await wait_for_waf_ready(page)
+			else:
+				raise RuntimeError(await _why_no_button(page, buttons, provider))
 
 		# Wall-clock, not a tick count: on a flaky network one whoami blocks for the
 		# whole HTTP timeout, and 60 ticks × 25s was a request that never came back.
@@ -1285,7 +1377,14 @@ async def _browser_login(
 		challenge_started: dict[int, tuple[str, float, int]] = {}
 		while time.monotonic() < deadline:
 			progress['phase'] = '验证站点登录结果'
-			found = await _logged_in(context, base_url, root)
+			if is_hiyo_target:
+				hiyo_login = await _hiyo_local_auth(context)
+				if hiyo_login is not None:
+					won = True
+					return hiyo_login
+				found = None
+			else:
+				found = await _logged_in(context, base_url, root)
 			# Drain after verification too: its awaits may deliver the OAuth response.
 			while responses:
 				response = responses.pop(0)
@@ -1293,7 +1392,12 @@ async def _browser_login(
 					body = await response.json()
 				except Exception:  # HTML/WAF/closed responses are not login proof
 					continue
-				if not isinstance(body, dict) or body.get('success') is not True:
+				if not isinstance(body, dict):
+					continue
+				valid_body = body.get('success') is True or (
+					is_hiyo_target and type(body.get('code')) is int and body['code'] == 0
+				)
+				if not valid_body:
 					continue
 				data = body.get('data')
 				if not isinstance(data, dict):
@@ -1302,8 +1406,11 @@ async def _browser_login(
 				user = data.get('user', data)
 				if isinstance(value, str) and value.strip():
 					token = value.strip()
-					if not token.lower().startswith('bearer '):
+					if not is_hiyo_target and not token.lower().startswith('bearer '):
 						token = f'Bearer {token}'
+					refresh = data.get('refresh_token')
+					if is_hiyo_target and isinstance(refresh, str) and refresh.strip():
+						refresh_token = refresh.strip()
 					token_user = {}
 					if isinstance(user, dict) and user.get('id'):
 						token_user = {key: val for key, val in user.items() if key not in ('access_token', 'refresh_token')}
@@ -1315,7 +1422,7 @@ async def _browser_login(
 				# logged in from yesterday — one OAuth round trip a day. Reuse the live
 				# session instead if the launch cost ever matters.
 				won = True  # a newer card is in the jar; do not put the old one back over it
-				return BrowserLogin(credential, user, token)
+				return BrowserLogin(credential, user, token, refresh_token if is_hiyo_target else None)
 			turnstile_clicked = False
 			for open_page in list(context.pages):
 				if await _click_turnstile(open_page):
@@ -1422,15 +1529,21 @@ async def _browser_login(
 					# LinuxDO button stayed visible and clickable behind the site's own challenge,
 					# the click was accepted mechanically, and the page never moved. Same bounded
 					# attempt budget; a click is browser progress and never login proof.
-					await _unblock_login(open_page, buttons)
-					await _click_first(open_page, buttons)
+					await _unblock_login(
+						open_page, buttons, accept_terms=not manual_confirmation,
+						close_popups=not manual_confirmation,
+					)
+					await _click_first(
+						open_page, buttons, accept_terms=not manual_confirmation,
+						close_popups=not manual_confirmation,
+					)
 				challenge_started[id(open_page)] = (state[0], time.monotonic(), state[2] + 1)
 				seen = []
 				still = 0
 				break
 			progress['phase'] = '等待授权跳转或确认'
 			for open_page in context.pages:  # consent may be a popup or the same tab
-				if 'oauth' in open_page.url or 'authorize' in open_page.url:
+				if not manual_confirmation and ('oauth' in open_page.url or 'authorize' in open_page.url):
 					await dismiss_popups(open_page)
 					await _click_first(open_page, CONSENT_TEXTS, timeout_ms=CONSENT_TIMEOUT_MS)
 			tick += 1

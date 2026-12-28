@@ -123,10 +123,10 @@ test('duplicate names are checked after appending the username suffix', () => {
 
 test('a shared name prefix and password let rows contain only the name suffix and username', () => {
   const result = batch.parseBatchAccounts(
-    '126\tuser126@example.test\nAI福利站209\tuser209@example.test',
+    '126\tuser126@example.test\nDemo209\tuser209@example.test',
     'chatflows.example.test',
     'password',
-    { namePrefix: 'AI福利站', sharedPassword: 'common pass' },
+    { namePrefix: 'Demo', sharedPassword: 'common pass' },
   )
 
   assert.deepEqual(result.errors, [])
@@ -135,8 +135,8 @@ test('a shared name prefix and password let rows contain only the name suffix an
     username: input.username,
     password: input.password,
   })), [
-    { name: 'AI福利站126', username: 'user126@example.test', password: 'common pass' },
-    { name: 'AI福利站209', username: 'user209@example.test', password: 'common pass' },
+    { name: 'Demo126', username: 'user126@example.test', password: 'common pass' },
+    { name: 'Demo209', username: 'user209@example.test', password: 'common pass' },
   ])
 })
 
@@ -205,7 +205,7 @@ test('Tab insertion replaces the selected text and returns the new caret positio
 })
 
 test('repeated Tab insertion supports three-column password rows', () => {
-  let value = 'DemoAccount'
+  let value = 'OpenMinds126'
   let caret = value.length
   for (const field of ['demo@example.test', 'password']) {
     const inserted = batch.insertTabAtSelection(value, caret, caret)
@@ -213,8 +213,8 @@ test('repeated Tab insertion supports three-column password rows', () => {
     caret = value.length
   }
 
-  assert.equal(value, 'DemoAccount\tdemo@example.test\tpassword')
-  assert.equal(batch.parseBatchAccounts(value, 'https://example.test', 'password').rows[0].input.username,
+  assert.equal(value, 'OpenMinds126\tdemo@example.test\tpassword')
+  assert.equal(batch.parseBatchAccounts(value, 'https://openminds.one', 'password').rows[0].input.username,
     'demo@example.test')
 })
 

@@ -122,9 +122,10 @@ export default function ProfileCleanupModal({ isOpen, onClose, onDeleted }: Prof
                     key={p.key}
                     className="flex items-center justify-between gap-3 rounded-medium bg-default-100 px-3 py-2"
                   >
-                    <Checkbox size="sm" isSelected={chosen.has(p.key)} onValueChange={(on) => toggle(p.key, on)}>
+                    <Checkbox size="sm" className="min-w-0" classNames={{ label: 'min-w-0' }}
+                      isSelected={chosen.has(p.key)} onValueChange={(on) => toggle(p.key, on)}>
                       <span className="min-w-0">
-                        <span className="block truncate font-mono text-tiny">{p.key}</span>
+                        <span className="block break-all font-mono text-tiny">{p.key}</span>
                         {p.old_layout && (
                           <Chip size="sm" variant="flat" className="mt-1 h-4 text-[10px]">
                             旧目录结构

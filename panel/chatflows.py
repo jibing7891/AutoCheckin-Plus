@@ -75,6 +75,49 @@ def _error_message(response, api_key: str) -> str:
 	return f'HTTP {response.status_code}'
 
 
+def parse_model_list(response: httpx.Response, api_key: str = '') -> list[str]:
+	"""Reject incomplete catalogs so a bad response cannot trigger false removals."""
+	if response.status_code != 200:
+		raise RuntimeError(f'读取模型列表失败（HTTP {response.status_code}）')
+	try:
+		body = response.json()
+	except ValueError:
+		raise RuntimeError('模型列表响应不是有效 JSON') from None
+	if not isinstance(body, dict) or not isinstance(body.get('data'), list):
+		raise RuntimeError('模型列表响应缺少 data 数组')
+	if (
+		body.get('success', True) is not True
+		or body.get('error') not in (None, '', False)
+		or str(body.get('code', 0)) not in ('0', '200')
+	):
+		raise RuntimeError('站点返回模型列表错误')
+	if body.get('has_more') or body.get('next_page'):
+		raise RuntimeError('站点只返回了部分模型')
+	if not body['data']:
+		raise RuntimeError('站点没有返回可用模型')
+	api_key = api_key.strip()
+	models = {}
+	for item in body['data']:
+		raw = item.get('id') if isinstance(item, dict) else None
+		if not isinstance(raw, str) or not raw.isprintable():
+			raise RuntimeError('模型列表中存在无效的模型名称')
+		name = raw.strip()
+		if not name or len(name) > 256 or (api_key and api_key in name):
+			raise RuntimeError('模型列表中存在无效的模型名称')
+		models[name] = None
+	return list(models)
+
+
+async def fetch_model_list(gateway: Gateway, api_key: str) -> httpx.Response:
+	"""GET only. A public catalog gets no credentials, even on redirect."""
+	headers = {}
+	if api_key:
+		validate_api_key(api_key)
+		headers['Authorization'] = f'Bearer {api_key}'
+	async with sub2api._client(gateway.origin) as client:
+		return await client.get(f'{gateway.api_path}/models', headers=headers, follow_redirects=False)
+
+
 async def list_models(base_url: str, api_key: str) -> list[str]:
 	"""Read available gateway models without creating a billable completion."""
 	gateway = gateway_for(base_url)
@@ -82,27 +125,10 @@ async def list_models(base_url: str, api_key: str) -> list[str]:
 		raise ValueError(UNSUPPORTED_SITE)
 	api_key = api_key.strip()
 	validate_api_key(api_key)
-	async with sub2api._client(gateway.origin) as client:
-		response = await client.get(
-			f'{gateway.api_path}/models', headers={'Authorization': f'Bearer {api_key}'}, follow_redirects=False,
-		)
+	response = await fetch_model_list(gateway, api_key)
 	if response.status_code != 200:
 		raise RuntimeError(f'读取模型列表失败：{_error_message(response, api_key)}')
-	try:
-		body = response.json()
-	except ValueError:
-		raise RuntimeError('模型列表响应不是有效 JSON') from None
-	items = body.get('data') if isinstance(body, dict) else None
-	if not isinstance(items, list):
-		raise RuntimeError('模型列表响应缺少 data 数组')
-	models = list(dict.fromkeys(
-		item['id'].strip()
-		for item in items
-		if isinstance(item, dict) and isinstance(item.get('id'), str) and item['id'].strip()
-	))
-	if not models:
-		raise RuntimeError('站点没有返回可用模型')
-	return models
+	return parse_model_list(response, api_key)
 
 
 def _response_text(body: dict) -> str:

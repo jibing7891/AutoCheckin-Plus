@@ -23,7 +23,7 @@ import {
   useDisclosure,
 } from '@heroui/react'
 import { api, type Account, type LoginMethod, type Mechanism, type LunaLassoState, type LunaPotRound, type LunaPotState } from './api'
-import { describe, hasStellaisleRecovery, isStellaisle, money, toastMoney } from './checkinDisplay'
+import { describe, hasStellaisleRecovery, isHiyoGitHub, isStellaisle, loginControls, money, toastMoney } from './checkinDisplay'
 import AccountForm, { FIELD } from './AccountForm'
 import BatchAddAccountsModal from './BatchAddAccountsModal'
 import ChatRequestSettingsModal from './ChatRequestSettingsModal'
@@ -32,12 +32,17 @@ import DeleteAccountModal from './DeleteAccountModal'
 import ProfileCleanupModal from './ProfileCleanupModal'
 import AccountAvatar from './AccountAvatar'
 import AccountDragHandle from './AccountDragHandle'
+import MobileAccountCard from './MobileAccountCard'
+import { useCardLayout } from './useCardLayout'
+import { selectionSummary, selectVisible } from './accountSelection'
 import { ACCOUNT_ORDER_KEY, moveAccount, orderAccounts, readAccountOrder } from './accountOrder'
 import PromoCard from './PromoCard'
 import AnnouncementBell from './AnnouncementBell'
+import ModelMonitorBell from './ModelMonitorBell'
+import TwelveZXRenewalBell from './TwelveZXRenewalBell'
 import ThemeToggle from './ThemeToggle'
 import { defaultSkins, type AvatarColor, type AvatarShape } from './avatar'
-import { BatchAddIcon, loginMethodMeta, LunaPotIcon, RefreshIcon, SearchIcon } from './icons'
+import { BatchAddIcon, CalendarCheckIcon, loginMethodMeta, LunaPotIcon, RefreshIcon, SearchIcon } from './icons'
 import { useStuck } from './useStuck'
 import type { AccountSaved, IdpInjection, LuckyCardResult } from './api'
 
@@ -48,8 +53,9 @@ function toastStack(): HTMLElement {
   if (existing) return existing
   const stack = document.createElement('div')
   stack.id = 'toast-stack'
+  stack.setAttribute('role', 'status')
   stack.className =
-    'fixed top-3 right-3 left-3 sm:left-auto sm:top-6 sm:right-6 z-50 flex flex-col items-end gap-2'
+    'pointer-events-none fixed top-3 right-3 left-3 sm:left-auto sm:top-6 sm:right-6 z-[60] flex flex-col items-end gap-2 [overflow-wrap:anywhere]'
   document.body.appendChild(stack)
   return stack
 }
@@ -104,13 +110,7 @@ function statusChip(acc: Account): ChipState {
   return acc.enabled ? state : { ...state, text: `${state.text}·已停用`, color: 'default' }
 }
 
-/** OAuth-only account with no password yet — it needs the one-time browser hop. */
-const needsBrowser = (acc: Account) =>
-  !isStellaisle(acc.base_url) && (acc.login_method === 'linuxdo' || acc.login_method === 'github') && !(acc.username && acc.has_password)
-
-const needsInteractiveLogin = (acc: Account) =>
-  needsBrowser(acc)
-  || (acc.login_method === 'password' && acc.base_url.replace(/\/+$/, '') === 'https://go.penguin.ooo' && acc.has_password)
+const hiyoLoginHint = '如需授权，请在弹出的窗口中阅读并确认条款，登录 GitHub 并完成授权（最多 5 分钟）。'
 
 type RowAction = { key: string; label: string; color: 'default' | 'secondary' | 'danger' | 'success' | 'warning'; run: () => void }
 
@@ -309,6 +309,7 @@ const ranToday = (iso: string | null): boolean => {
 }
 
 export default function App() {
+  const cardLayout = useCardLayout()
   const [accounts, setAccounts] = useState<Account[]>([])
   const [accountOrder, setAccountOrder] = useState(readAccountOrder)
   const [orderMessage, setOrderMessage] = useState('')
@@ -319,7 +320,8 @@ export default function App() {
   const [balanceBusyIds, setBalanceBusyIds] = useState<Set<number>>(new Set())
   const [refreshingAllBalances, setRefreshingAllBalances] = useState(false)
   const [bulkBalanceProgress, setBulkBalanceProgress] = useState<{ completed: number; total: number } | null>(null)
-  const [batching, setBatching] = useState(false)
+  const [batchIds, setBatchIds] = useState<Set<number> | null>(null)
+  const batching = batchIds !== null
   const [editing, setEditing] = useState<Account | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [search, setSearch] = useState('')
@@ -443,6 +445,10 @@ export default function App() {
    *  would mean discovering it at 08:30 tomorrow instead. */
   async function afterSaved(saved?: AccountSaved) {
     await refresh()
+    if (saved && isHiyoGitHub(saved.account.base_url, saved.account.login_method)) {
+      toast(`${saved.account.name} 已保存。单独点击「签到」可登录并签到，「浏览器登录」仅授权。`, true)
+      return
+    }
     const check = saved?.credential
     if (!check) return
     if (check.ok) {
@@ -459,7 +465,9 @@ export default function App() {
       toast(hasStellaisleRecovery(acc)
         ? `${acc.name} 正在查询签到状态。需要时会自动登录，请留意官网窗口的验证提示。`
         : `${acc.name} 正在查询签到状态。若需登录，请在 5 分钟内确认两项声明并登录。`, true)
-    } else if (needsBrowser(acc)) toast(`${acc.name}: 正在签到，要走一次浏览器登录，可能要 1~2 分钟`, true)
+    } else if (isHiyoGitHub(acc.base_url, acc.login_method)) {
+      toast(`${acc.name} 正在检查 Hiyo Free 签到状态。${hiyoLoginHint}`, true)
+    } else if (loginControls(acc).inject) toast(`${acc.name}: 正在签到，要走一次浏览器登录，可能要 1~2 分钟`, true)
     return run(acc.id, () => api.checkIn(acc.id), (outcome) => toast(
       `${acc.name}: ${describe(outcome, acc)}`,
       outcome.checkin_unavailable || outcome.skip_reason === 'window_closed' ? 'warning' : outcome.success,
@@ -554,6 +562,14 @@ export default function App() {
   }
 
   const browserLogin = (acc: Account) => {
+    if (isHiyoGitHub(acc.base_url, acc.login_method)) {
+      toast(`${acc.name} 正在打开 Hiyo Free 登录窗口。${hiyoLoginHint}`, true)
+      return run(acc.id, () => api.browserLogin(acc.id, false, false), (result) => {
+        toast(result.warning ?? (result.session_stored
+          ? `${acc.name} 已完成 Hiyo Free 登录。点击「签到」可领取今日奖励。`
+          : `${acc.name} 未能确认 Hiyo Free 登录状态，请重新登录。`), result.session_stored && !result.warning)
+      })
+    }
     const isPenguin = acc.base_url.replace(/\/+$/, '') === 'https://go.penguin.ooo'
     toast(
       isPenguin
@@ -924,7 +940,7 @@ export default function App() {
 
   async function checkInMany(ids: number[]) {
     if (ids.length === 0) return
-    setBatching(true)
+    setBatchIds(new Set(ids))
     setError(null)
     try {
       const results = await api.checkInMany(ids)
@@ -949,7 +965,7 @@ export default function App() {
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
-      setBatching(false)
+      setBatchIds(null)
       await refresh()
     }
   }
@@ -1011,10 +1027,11 @@ export default function App() {
   const visible = query
     ? ordered.filter((a) => a.name.toLowerCase().includes(query) || a.base_url.toLowerCase().includes(query))
     : ordered
-  const enabledVisibleIds = visible.filter((a) => a.enabled).map((a) => a.id)
-  const selectedIds = Array.from(selected, Number)
   const selectedAccounts = accounts.filter((account) => selected.has(String(account.id)))
-  const batchTargets = selectedIds.length ? selectedIds : enabledVisibleIds
+  const selection = selectionSummary(visible, selected)
+  const batchTargets = selection.targets
+  const canRefreshBalances = !refreshingAllBalances && !balanceBusyIds.size && accounts.length > 0 &&
+    busyId === null && !batching && !cardBusyIds.size
   // Over the full list, never `visible`: colours would jump around while typing a query.
   const skins = useMemo(() => defaultSkins(accounts), [accounts])
 
@@ -1047,20 +1064,23 @@ export default function App() {
     })
   }
 
-  // Derived once, rendered twice: the table on a wide screen, cards on a phone. Keeping the
-  // derivation here is what stops the two layouts from drifting apart.
+  // Both layouts use the same capability checks, busy states and handlers.
   const rendered = visible.map((acc) => {
     const chip = statusChip(acc)
+    const controls = loginControls(acc)
     return {
       acc,
       chip,
+      passwordMark: controls.passwordMark,
+      passwordHint: hasStellaisleRecovery(acc) ? '已开启自动恢复登录，可在「编辑」中关闭'
+        : isStellaisle(acc.base_url) ? '已保存账号密码，点击「签到」可在官网完成登录验证' : '已有账号密码，签到走纯 HTTP，不开浏览器',
       dragHandle: visible.length > 1 && (
         <AccountDragHandle account={acc} onMove={(targetId) => reorderAccount(acc, targetId)} />
       ),
       method: loginMethodMeta(acc.login_method),
       /** The site's own error, else why a status is less certain than it looks. */
       note: acc.last_error ?? chip.hint,
-      busy: busyId === acc.id || (batching && (selected.size ? selected.has(String(acc.id)) : acc.enabled)),
+      busy: busyId === acc.id || !!batchIds?.has(acc.id),
       cardBusy: cardBusyIds.has(acc.id),
       balanceBusy: balanceBusyIds.has(acc.id),
       actions: [
@@ -1084,15 +1104,13 @@ export default function App() {
             }]
           : []),
         { key: 'balance', label: '刷新余额', color: 'default' as const, run: () => void refreshBalance(acc) },
-        ...(needsInteractiveLogin(acc)
+        ...(controls.browser
           ? [{ key: 'browser', label: '浏览器登录', color: 'secondary' as const, run: () => void browserLogin(acc) }]
           : []),
-        // Offered on the same condition as 浏览器登录, and beside it: that one needs a desktop
-        // to open a window on, this one is how the same account gets set up on a server.
-        ...(needsBrowser(acc)
+        ...(controls.inject
           ? [{ key: 'inject', label: '注入会话', color: 'secondary' as const, run: () => openInject(acc) }]
           : []),
-        ...(acc.has_session && !isStellaisle(acc.base_url) && !(acc.username && acc.has_password)
+        ...(controls.bootstrap
           ? [{ key: 'bootstrap', label: '设置密码', color: 'default' as const, run: () => void bootstrap(acc) }]
           : []),
         { key: 'edit', label: '编辑', color: 'default', run: () => openForm(acc) },
@@ -1112,8 +1130,7 @@ export default function App() {
 
 
   /** Keep utility actions beside the run time and row management at the far edge of the table. */
-  const actionRow = (row: (typeof rendered)[number], variant: 'table' | 'card') => {
-    const compact = variant === 'card' ? 'min-w-0 shrink-0 px-2 text-tiny' : 'min-w-0 shrink-0 px-1.5 text-tiny'
+  const renderActions = (row: (typeof rendered)[number]) => {
     const actions: RowAction[] = [
       {
         key: 'checkin',
@@ -1152,7 +1169,16 @@ export default function App() {
         onPress: action.run,
       }
 
-      if (variant === 'table' && (action.key === 'balance' || action.key === 'luna-pot')) {
+      if (cardLayout) {
+        return (
+          <Button key={action.key} {...buttonProps} size="md" variant="flat"
+            className="min-h-10 h-auto min-w-0 whitespace-normal px-1 py-2 leading-5">
+            {action.label}
+          </Button>
+        )
+      }
+
+      if (action.key === 'balance' || action.key === 'luna-pot') {
         const hint = action.key === 'luna-pot'
           ? lunaPotActionHint(row.acc)
           : action.label
@@ -1177,7 +1203,7 @@ export default function App() {
         <Button
           key={action.key}
           {...buttonProps}
-          className={compact}
+          className="min-w-0 shrink-0 px-1.5 text-tiny"
           title={action.key === 'luna-lasso' ? lunaLassoActionHint(row.acc) : undefined}
         >
           {action.label}
@@ -1185,8 +1211,34 @@ export default function App() {
       )
     }
 
+    if (cardLayout) {
+      const { acc, chip } = row
+      const isPrimary = (action: RowAction) => action.key === 'checkin' || action.key === 'balance'
+      const hints = []
+      if (acc.supports_luna_pot) hints.push(lunaPotActionHint(acc))
+      if (acc.supports_luna_lasso) hints.push(lunaLassoActionHint(acc))
+      if (actions.some(({ key }) => key === 'browser') || isStellaisle(acc.base_url)) {
+        hints.push('如需浏览器授权，请在运行面板的电脑上完成。')
+      }
+      return (
+        <MobileAccountCard
+          key={acc.id}
+          account={acc}
+          selected={selected.has(String(acc.id))}
+          onSelect={(on) => toggleOne(acc.id, on)}
+          avatar={row.avatar}
+          dragHandle={row.dragHandle}
+          status={<Chip color={chip.color} variant="flat" size="sm">{chip.text}</Chip>}
+          lastRun={runAt(acc.last_run_at)}
+          note={row.note}
+          passwordHint={row.passwordMark && row.passwordHint}
+          primaryActions={actions.filter(isPrimary).map(renderAction)}
+          moreActions={actions.filter((action) => !isPrimary(action)).map(renderAction)}
+          actionHints={hints}
+        />
+      )
+    }
     return (
-      variant === 'table' ? (
         <div className="flex w-full min-w-0 items-center justify-between gap-6">
           <div className="flex min-w-0 flex-wrap items-center gap-0.5">
             {utilityActions.map(renderAction)}
@@ -1195,146 +1247,201 @@ export default function App() {
             {managementActions.map(renderAction)}
           </div>
         </div>
-      ) : (
-        <div className="flex min-w-0 flex-wrap items-center gap-0.5">
-          {actions.map(renderAction)}
-        </div>
-      )
     )
   }
   return (
-    <div className="min-h-screen bg-background p-3 sm:p-6">
-      <div className="max-w-[1400px] mx-auto space-y-4 sm:space-y-6" onKeyDownCapture={moveByKey}>
+    <div className="panel-page min-h-screen bg-background p-3 sm:p-6">
+      <div className={cardLayout ? 'mobile-panel mx-auto max-w-2xl' : 'mx-auto max-w-[1400px] space-y-4 sm:space-y-6'} onKeyDownCapture={moveByKey}>
         {/* Sticky sentinel. The negative margin cancels the container's space-y so the header stays put. */}
-        <div ref={sentinel} className="h-0 -mb-4 sm:-mb-6" />
+        <div ref={sentinel} className="hidden h-0 -mb-6 lg:block" />
         <header
-          data-account-toolbar
-          className={`sticky top-2 sm:top-4 z-30 flex flex-col border transition-all duration-300 ease-out ${
+          data-account-toolbar={!cardLayout || undefined}
+          className={cardLayout ? 'contents' : `sticky top-2 sm:top-4 z-30 flex flex-col border transition-all duration-300 ease-out ${
             stuck
               ? `gap-0 rounded-large bg-background/70 backdrop-blur-xl shadow-medium border-default-200/50 p-2 ${
                   selectedAccounts.length > 0
                     ? 'xl:flex-row xl:items-center xl:justify-between xl:gap-4'
-                    : 'sm:flex-row sm:items-center sm:justify-between sm:gap-4'
+                    : 'lg:flex-row lg:items-center lg:justify-between lg:gap-4'
                 }`
               : `gap-3 rounded-none bg-transparent shadow-none border-transparent p-0 ${
                   selectedAccounts.length > 0
                     ? 'sm:gap-3 sm:items-stretch'
-                    : 'sm:flex-row sm:items-center sm:justify-between sm:gap-4'
+                    : 'lg:flex-row lg:items-center lg:justify-between lg:gap-4'
                 }`
           }`}
         >
-          <div
-            className={`grid min-w-0 transition-all duration-300 ease-out sm:flex-1 sm:grid-rows-[1fr] sm:opacity-100 ${
-              stuck ? 'grid-rows-[0fr] opacity-0' : 'grid-rows-[1fr] opacity-100'
-            }`}
-          >
-            {/* On a phone the whole title block folds away when stuck — the bar is 98px otherwise,
-                and the controls are the only part worth that much of a 844px screen. */}
-            <div className="overflow-hidden sm:overflow-visible">
-              <h1 className="text-xl sm:text-2xl font-bold font-serif">自动签到管理面板</h1>
-              <div
-                className={`grid transition-all duration-300 ease-out ${stuck ? 'grid-rows-[0fr] opacity-0' : 'grid-rows-[1fr] opacity-100'}`}
-              >
-                <p className="overflow-hidden text-default-500 text-xs sm:whitespace-nowrap sm:text-sm">
-                  面板开着就会自动补签：每个账号每天成功一次，失败按 15 分钟 → 30 分钟 → 1 → 2 小时退避重试
-                  {/* Here rather than in the toolbar: cleaning up profiles is maintenance, and
-                      the toolbar's three controls are what someone came to the page to press.
-                      A link keeps it reachable without competing with them on a phone. */}
-                  <button
-                    type="button"
-                    onClick={onCleanupOpen}
-                    className="ml-2 underline decoration-dotted underline-offset-2 hover:text-default-700"
-                  >
-                    清理 profile
-                  </button>
-                </p>
+          {!cardLayout && (
+            <div
+              className={`grid min-w-0 transition-all duration-300 ease-out sm:flex-1 sm:grid-rows-[1fr] sm:opacity-100 ${
+                stuck ? 'grid-rows-[0fr] opacity-0' : 'grid-rows-[1fr] opacity-100'
+              }`}
+            >
+              <div className="account-heading overflow-hidden sm:overflow-visible">
+                <h1 className="text-xl sm:text-2xl font-bold font-serif">自动签到管理面板</h1>
+                <div
+                  className={`grid transition-all duration-300 ease-out ${stuck ? 'grid-rows-[0fr] opacity-0' : 'grid-rows-[1fr] opacity-100'}`}
+                >
+                  <p className="overflow-hidden text-default-500 text-xs sm:whitespace-nowrap sm:text-sm">
+                    <span className="account-hint-full">面板开着就会自动补签，每个账号每天成功一次，失败后按 15、30、60、120 分钟重试</span>
+                    <span className="account-hint-short" title="每个账号每天成功一次，失败后按 15、30、60、120 分钟重试">每日自动补签<span>，失败后按 15、30、60、120 分钟重试</span></span>
+                    <button
+                      type="button"
+                      onClick={onCleanupOpen}
+                      className="ml-2 underline decoration-dotted underline-offset-2 hover:text-default-700"
+                    >
+                      清理 profile
+                    </button>
+                  </p>
+                </div>
               </div>
             </div>
-          </div>
+          )}
           <div
-            className={`flex min-w-0 flex-wrap items-center justify-end gap-2 sm:gap-1 ${
+            className={cardLayout ? 'contents' : `flex min-w-0 flex-wrap items-center justify-end gap-2 sm:gap-1 ${
               selectedAccounts.length > 0 ? 'xl:flex-nowrap' : 'sm:flex-nowrap'
             }`}
           >
-            <ThemeToggle />
-            <AnnouncementBell
-              sites={accounts.map((account) => account.base_url)}
-              notifyNew={(count) => toast(`检测到 ${count} 条新站点公告`, 'warning')}
-            />
-            <Input
-              name="account-filter"
-              autoComplete="off"
-              isClearable
-              value={search}
-              onValueChange={setSearch}
-              onClear={() => setSearch('')}
-              placeholder="搜索名称或网站"
-              aria-label="搜索账号"
-              startContent={<SearchIcon className="shrink-0 text-default-400" />}
-              className="min-w-0 flex-1 sm:w-48 sm:flex-none"
-              classNames={FIELD}
-            />
-            <Button color="primary" variant="flat" className="shrink-0" onPress={() => openForm(null)}>
-              <span className="sm:hidden">+ 添加</span>
-              <span className="hidden sm:inline">+ 添加账号</span>
-            </Button>
-            <Tooltip content="批量添加同站账号">
+            <div className="mb-4 flex items-center gap-2 lg:contents">
+              {cardLayout && (
+                <div className="mr-auto flex min-w-0 items-center gap-2">
+                  <span className="hidden h-10 w-10 shrink-0 place-items-center rounded-xl bg-primary text-primary-foreground min-[360px]:grid">
+                    <CalendarCheckIcon className="h-6 w-6" />
+                  </span>
+                  <div>
+                    <h1 className="text-xl font-bold leading-tight">自动签到</h1>
+                    <p className="text-xs leading-5 text-default-500">
+                      共 {accounts.length} 个 · 启用 {accounts.filter((a) => a.enabled).length} 个
+                    </p>
+                  </div>
+                </div>
+              )}
+              <ThemeToggle />
+              {cardLayout && (
+                <Button color="primary" className="shrink-0 px-3" onPress={() => openForm(null)}>+ 添加账号</Button>
+              )}
+            </div>
+            <div className="panel-shortcuts grid grid-cols-3 gap-2 lg:contents">
+              <AnnouncementBell
+                sites={accounts.map((account) => account.base_url)}
+                notifyNew={(count) => toast(`检测到 ${count} 条新站点公告`, 'warning')}
+              />
+              <ModelMonitorBell
+                accounts={accounts}
+                notifyNew={(message) => toast(message, 'warning')}
+              />
+              <TwelveZXRenewalBell
+                accounts={accounts}
+                notifyNew={(message) => toast(message, 'warning')}
+              />
+            </div>
+            <div data-account-toolbar={cardLayout || undefined} className="panel-filter lg:contents">
+              <div className="flex items-center gap-2 lg:contents">
+                <Input
+                  name="account-filter"
+                  autoComplete="off"
+                  isClearable
+                  value={search}
+                  onValueChange={setSearch}
+                  onClear={() => setSearch('')}
+                  placeholder={cardLayout ? '搜名称或网站' : '搜索名称或网站'}
+                  aria-label="搜索账号"
+                  startContent={<SearchIcon className="shrink-0 text-default-400" />}
+                  className="min-w-0 flex-1 sm:w-48 sm:flex-none"
+                  classNames={cardLayout ? { inputWrapper: 'bg-content1 shadow-none border border-default-200', input: 'text-base' } : FIELD}
+                />
+                {!cardLayout && (
+                  <Button color="primary" variant="flat" className="shrink-0 min-w-16 px-4" onPress={() => openForm(null)}>
+                    + 添加账号
+                  </Button>
+                )}
+                <Tooltip content="批量添加同站账号">
+                  <Button
+                    color="default" variant="flat"
+                    aria-label="批量添加同站账号" title="批量添加同站账号"
+                    className="shrink-0 min-w-0 gap-1 px-2 lg:px-3"
+                    onPress={openBatchAdd}
+                  >
+                    <BatchAddIcon className="lg:hidden" />
+                    批量添加
+                  </Button>
+                </Tooltip>
+              </div>
+              {cardLayout && (
+                <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-2 text-xs text-default-500">
+                  <Checkbox
+                    aria-label={query ? '全选筛选结果' : '全选账号'}
+                    isSelected={selection.all}
+                    isIndeterminate={selection.partial}
+                    isDisabled={!visible.length || batching || deletingSelected}
+                    onValueChange={(on) => setSelected(selectVisible(visible, on))}
+                    className="-my-1 min-h-10"
+                  >
+                    <span className="text-sm text-default-600">全选{query ? '当前' : ''} ({visible.length})</span>
+                  </Checkbox>
+                  {selected.size > 0 ? (
+                    <div className="flex items-center gap-1">
+                      <span role="status">已选 {selected.size}{selection.hidden > 0 && `，含筛选外 ${selection.hidden} 个`}</span>
+                      <Button variant="light" color="primary" className="min-w-0 px-2" isDisabled={batching || deletingSelected}
+                        onPress={() => setSelected(new Set())}>清空</Button>
+                    </div>
+                  ) : (
+                    <Button variant="light" className="min-w-0 px-1 text-xs text-default-500" onPress={onCleanupOpen}>
+                      清理 profile
+                    </Button>
+                  )}
+                </div>
+              )}
+            </div>
+            <div className="panel-batch-bar lg:contents">
+              <Tooltip content={bulkBalanceProgress
+                ? `正在刷新余额 ${bulkBalanceProgress.completed}/${bulkBalanceProgress.total}`
+                : '刷新所有账号余额'}>
+                <Button
+                  color="default"
+                  variant="flat"
+                  isIconOnly={!cardLayout || !!selected.size}
+                  isLoading={refreshingAllBalances}
+                  isDisabled={!canRefreshBalances}
+                  aria-label="刷新所有账号余额"
+                  title="刷新所有账号余额"
+                  className={cardLayout ? 'min-w-11 h-11 px-2' : 'shrink-0 min-w-9 w-9 h-9 p-0'}
+                  onPress={() => void refreshAllBalances()}
+                >
+                  {!refreshingAllBalances && <RefreshIcon />}
+                  {cardLayout && !selected.size && (bulkBalanceProgress
+                    ? `刷新中 ${bulkBalanceProgress.completed}/${bulkBalanceProgress.total}` : '刷新全部余额')}
+                </Button>
+              </Tooltip>
               <Button
-                color="default"
-                variant="flat"
-                aria-label="批量添加同站账号"
-                title="批量添加同站账号"
-                className="shrink-0 min-w-9 w-9 px-0 sm:w-auto sm:px-3"
-                onPress={openBatchAdd}
+                color="primary"
+                className={cardLayout ? 'order-last h-11 min-w-0 flex-1 gap-1 px-1 font-semibold' : 'shrink-0'}
+                isLoading={batching}
+                isDisabled={refreshingAllBalances || deletingSelected || batchTargets.length === 0}
+                onPress={() => checkInMany(batchTargets)}
               >
-                <BatchAddIcon className="sm:hidden" />
-                <span className="hidden sm:inline">批量添加</span>
+                {cardLayout && !batching && !selected.size && !query && <CalendarCheckIcon />}
+                {batching ? `签到中 (${batchIds.size})` : selected.size ? `签到选中 (${selected.size})`
+                  : query ? `签到筛选结果 (${batchTargets.length})` : '全部签到'}
               </Button>
-            </Tooltip>
-            <Tooltip content={bulkBalanceProgress
-              ? `正在刷新余额 ${bulkBalanceProgress.completed}/${bulkBalanceProgress.total}`
-              : '刷新所有账号余额'}>
-              <Button
-                color="default"
-                variant="flat"
-                isIconOnly
-                isLoading={refreshingAllBalances}
-                isDisabled={refreshingAllBalances || balanceBusyIds.size > 0 || accounts.length === 0}
-                aria-label="刷新所有账号余额"
-                title="刷新所有账号余额"
-                className="shrink-0 min-w-9 w-9 h-9 p-0"
-                onPress={() => void refreshAllBalances()}
-              >
-                <RefreshIcon />
-              </Button>
-            </Tooltip>
-            <Button
-              color="primary"
-              className="shrink-0"
-              isLoading={batching}
-              isDisabled={refreshingAllBalances || batchTargets.length === 0}
-              onPress={() => checkInMany(batchTargets)}
-            >
-              {selected.size ? `签到选中 (${selected.size})` : query ? `签到筛选结果 (${enabledVisibleIds.length})` : '全部签到'}
-            </Button>
-            {selectedAccounts.length > 0 && (
-              <Button
-                color="danger"
-                variant="flat"
-                className="shrink-0"
-                isDisabled={deletingSelected}
-                onPress={askToDeleteSelected}
-              >
-                删除选中 ({selectedAccounts.length})
-              </Button>
-            )}
+              {selectedAccounts.length > 0 && (
+                <Button
+                  color="danger"
+                  variant="flat"
+                  className={cardLayout ? 'h-11 min-w-0 px-2' : 'shrink-0'}
+                  isDisabled={deletingSelected || batching || refreshingAllBalances}
+                  onPress={askToDeleteSelected}
+                >
+                  {cardLayout ? '删除选中' : `删除选中 (${selectedAccounts.length})`}
+                </Button>
+              )}
+            </div>
           </div>
         </header>
 
         {error && (
           <Card className="border border-danger-200 bg-danger-50">
             <CardBody className="flex flex-row items-start justify-between gap-3 py-3">
-              <p className="min-w-0 flex-1 text-sm text-danger-700">{error}</p>
+              <p className="min-w-0 flex-1 text-sm text-danger-700 [overflow-wrap:anywhere]">{error}</p>
               <Button
                 isIconOnly
                 size="sm"
@@ -1351,7 +1458,7 @@ export default function App() {
           </Card>
         )}
 
-        {loading ? (
+        {loading && !accounts.length ? (
           <div className="flex justify-center py-8">
             <Spinner label="加载中..." />
           </div>
@@ -1368,73 +1475,19 @@ export default function App() {
             </CardBody>
           </Card>
         ) : (
-          <>
-            {/* Phones get cards, not a table: eight columns need ~1100px, and squeezing them into
-                390 turns reaching 删除 into a horizontal-scroll hunt. Same data, same actions. */}
-            <div className="space-y-2 lg:hidden">
-              {rendered.map((row) => {
-                const { acc, chip, method, note, avatar } = row
-                return (
-                  <Card key={acc.id} data-account-row={acc.id} className="border border-default-200" shadow="none">
-                    <CardBody className="gap-2.5 p-3">
-                      <div className="flex items-start gap-2">
-                        <Checkbox
-                          size="sm"
-                          className="mt-1"
-                          aria-label={`选择「${acc.name}」`}
-                          isSelected={selected.has(String(acc.id))}
-                          onValueChange={(on) => toggleOne(acc.id, on)}
-                        />
-                        {row.dragHandle}
-                        {avatar}
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate font-medium">{acc.name}</p>
-                          <a
-                            href={acc.base_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="block truncate font-mono text-tiny text-primary underline underline-offset-2 hover:opacity-80"
-                          >
-                            {host(acc.base_url)}
-                          </a>
-                        </div>
-                        <Chip color={chip.color} variant="flat" size="sm" className="shrink-0">
-                          {chip.text}
-                        </Chip>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-tiny text-default-500">
-                        <span className="inline-flex items-center gap-1">
-                          <method.Icon className="shrink-0 text-default-400" />
-                          {method.label}
-                          {acc.username && acc.has_password && <span className="text-success">✓</span>}
-                        </span>
-                        <span className="font-mono tabular-nums text-default-600">{money(acc.last_quota, acc)}</span>
-                        <span className="font-mono tabular-nums text-default-400">{runAt(acc.last_run_at)}</span>
-                        <span className="text-default-400">
-                          {acc.mechanism === 'visit' ? '打开页面即签到' : '自动检测'}
-                          {acc.checkin_after ? ` · ${acc.checkin_after} 起` : ''}
-                        </span>
-                      </div>
-                      {/* Spelled out rather than a tooltip: there is no hover on a touch screen. */}
-                      {note && <p className="text-tiny text-default-500">{note}</p>}
-                      {actionRow(row, 'card')}
-                    </CardBody>
-                  </Card>
-                )
-              })}
+          cardLayout ? (
+            <div className="space-y-3" aria-label="账号列表">
+              {rendered.map(renderActions)}
             </div>
-
+          ) : (
             <Table
               aria-label="账号列表"
               removeWrapper={false}
-              className="hidden lg:block"
               classNames={{ th: 'text-tiny uppercase tracking-wide', td: 'py-3' }}
               selectionMode="multiple"
               selectedKeys={selected}
               onSelectionChange={(keys) =>
-                // 'all' means the visible rows: selecting filtered-out accounts is not what
-                // the header checkbox looks like it does.
-                setSelected(keys === 'all' ? new Set(visible.map((a) => String(a.id))) : new Set(Array.from(keys, String)))
+                setSelected(keys === 'all' ? selectVisible(visible, true) : new Set(Array.from(keys, String)))
               }
             >
               <TableHeader>
@@ -1503,9 +1556,8 @@ export default function App() {
                         <span className="inline-flex items-center gap-1.5">
                           <method.Icon className="shrink-0 text-default-400" />
                           {method.label}
-                          {acc.username && acc.has_password && (
-                            <Tooltip content={hasStellaisleRecovery(acc) ? '已开启自动恢复登录，可在「编辑」中关闭'
-                              : isStellaisle(acc.base_url) ? '已保存账号密码，点击「签到」可在官网完成登录验证' : '已有账号密码，签到走纯 HTTP，不开浏览器'}>
+                          {row.passwordMark && (
+                            <Tooltip content={row.passwordHint}>
                               <span className="text-success">✓</span>
                             </Tooltip>
                           )}
@@ -1522,16 +1574,21 @@ export default function App() {
                       <TableCell className="hidden xl:table-cell text-default-400 text-xs font-mono tabular-nums whitespace-nowrap">
                         {runAt(acc.last_run_at)}
                       </TableCell>
-                      <TableCell>{actionRow(row, 'table')}</TableCell>
+                      <TableCell>{renderActions(row)}</TableCell>
                     </TableRow>
                   )
                 })}
               </TableBody>
             </Table>
-          </>
+          )
         )}
       </div>
 
+      {cardLayout && (
+        <p className="mx-auto mt-5 max-w-2xl text-center text-xs leading-5 text-default-500">
+          面板运行时每天自动补签，失败后按 15、30、60、120 分钟重试。
+        </p>
+      )}
       <div className="sr-only" role="status">{orderMessage}</div>
       <AccountForm account={editing} isOpen={isOpen} onClose={onClose} onSaved={afterSaved} />
       <ChatRequestSettingsModal

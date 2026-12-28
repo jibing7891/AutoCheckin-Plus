@@ -1,0 +1,17 @@
+<resources>
+    <style name="Theme.CheckinMobile" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:colorAccent">#006FEE</item>
+        <item name="android:windowBackground">#FAFAFA</item>
+        <item name="android:navigationBarColor">#FFFFFF</item>
+        <item name="android:statusBarColor">#FAFAFA</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+    <style name="Theme.CheckinDark" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:colorAccent">#338EF7</item>
+        <item name="android:windowBackground">#101012</item>
+        <item name="android:navigationBarColor">#18181B</item>
+        <item name="android:statusBarColor">#101012</item>
+    </style>
+</resources>

@@ -98,7 +98,7 @@ DASHBOARD = '/api/v1/user/checkin'
 REDEEM_CHECKIN = '/api/v1/redeem/checkin'
 
 
-def sub2api_routes(wire, *responses, menu=(), api_status=None, origin=ORIGIN):
+def sub2api_routes(wire, *responses, menu=(), api_status=None, origin=ORIGIN, github_oauth_enabled=None):
 	public = {
 		'site_name': 'Example', 'registration_enabled': False, 'turnstile_enabled': True,
 		'custom_menu_items': [{
@@ -106,6 +106,8 @@ def sub2api_routes(wire, *responses, menu=(), api_status=None, origin=ORIGIN):
 			'url': url,
 		} for url in menu],
 	}
+	if github_oauth_enabled is not None:
+		public['github_oauth_enabled'] = github_oauth_enabled
 	routes = iter([
 		('/api/status', api_status if api_status is not None else httpx.Response(404, json={})),
 		('/api/v1/settings/public', httpx.Response(200, json={'code': 0, 'data': public})),
@@ -159,6 +161,29 @@ async def test_hiyo_dashboard_only_uses_its_own_checkin_route(wire, origin, path
 	site = await newapi.probe(origin + '/')
 	assert (site.backend, site.status_path, site.checkin_path) == ('sub2api_dashboard', path, path)
 	assert site.mechanism == 'endpoint'
+	assert not list(routes)
+
+
+@pytest.mark.parametrize(('origin', 'github_enabled', 'expected_methods'), [
+	('https://free.hiyo.top', True, ('password', 'github')),
+	('https://free.hiyo.top', False, ('password',)),
+	('https://free.hiyo.top:9443', True, ('password',)),
+	('https://free.hiyo.top.example.test', True, ('password',)),
+])
+async def test_hiyo_github_login_is_reported_only_for_exact_official_root(
+	wire, origin, github_enabled, expected_methods,
+):
+	path = '/api/v1/checkin' if origin == 'https://free.hiyo.top' else DASHBOARD
+	routes = sub2api_routes(
+		wire, (STANDARD, httpx.Response(404)), (REDEEM_CHECKIN, httpx.Response(404)),
+		(path, httpx.Response(401, json={'code': 'UNAUTHORIZED'})),
+		origin=origin, github_oauth_enabled=github_enabled,
+	)
+
+	site = await newapi.probe(origin)
+
+	assert site.backend == 'sub2api_dashboard'
+	assert site.login_methods == expected_methods
 	assert not list(routes)
 
 

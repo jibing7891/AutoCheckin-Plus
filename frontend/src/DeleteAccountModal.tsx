@@ -57,7 +57,7 @@ export default function DeleteAccountModal({ accounts, isOpen, onClose, isLoadin
   }
 
   return (
-    <Modal isOpen={isOpen} onClose={onClose} size="md" isDismissable={!busy} isKeyboardDismissDisabled={busy}>
+    <Modal isOpen={isOpen} onClose={onClose} size="md" scrollBehavior="inside" isDismissable={!busy} isKeyboardDismissDisabled={busy}>
       <ModalContent>
         <ModalHeader className="flex-col items-start gap-1 pb-2">
           <span>{singleAccount ? `删除「${singleAccount.name}」？` : `删除选中的 ${accounts.length} 个账号？`}</span>

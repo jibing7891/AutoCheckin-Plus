@@ -145,7 +145,7 @@ class FakePage:
 				'authorizeButtonVisible': self.authorize_button_visible,
 			}
 		if expression == penguin._READ_SESSION:
-			user = {'id': 'penguin-user-7', 'username': 'penguin-demo'} if self.authenticated else None
+			user = {'id': 'penguin-user-7', 'username': 'Penguin209'} if self.authenticated else None
 			return {
 				'status': 200,
 				'body': {'user': user, 'csrfToken': 'csrf-value' if user else None},
@@ -198,7 +198,7 @@ async def test_check_in_follows_auth_center_password_flow_and_posts_with_csrf(
 	monkeypatch, already_claimed, checked_in, hidden_text_username, oauth_consent_required,
 ):
 	account = Account(
-		id=7, name='penguin-demo', base_url='https://go.penguin.ooo',
+		id=7, name='Penguin209', base_url='https://go.penguin.ooo',
 		username='penguin@example.test', password='private-pass',
 	)
 	page = FakePage(
@@ -244,7 +244,7 @@ async def test_check_in_follows_auth_center_password_flow_and_posts_with_csrf(
 @pytest.mark.asyncio
 async def test_credential_verification_does_not_submit_a_checkin(monkeypatch):
 	account = Account(
-		id=7, name='penguin-demo', base_url='https://go.penguin.ooo',
+		id=7, name='Penguin209', base_url='https://go.penguin.ooo',
 		username='penguin@example.test', password='private-pass',
 	)
 	page = FakePage()
@@ -259,7 +259,7 @@ async def test_credential_verification_does_not_submit_a_checkin(monkeypatch):
 
 	assert result.ok is True
 	assert result.kind == 'password'
-	assert result.username == 'penguin-demo'
+	assert result.username == 'Penguin209'
 	assert result.api_user == 'penguin-user-7'
 	assert page.claims == []
 	assert page.balance_reads == 0
@@ -269,7 +269,7 @@ async def test_credential_verification_does_not_submit_a_checkin(monkeypatch):
 @pytest.mark.asyncio
 async def test_balance_refresh_reads_penguin_overview_without_checking_in(monkeypatch):
 	account = Account(
-		id=7, name='penguin-demo', base_url='https://go.penguin.ooo',
+		id=7, name='Penguin209', base_url='https://go.penguin.ooo',
 		username='penguin@example.test', password='private-pass',
 	)
 	page = FakePage()
@@ -285,7 +285,7 @@ async def test_balance_refresh_reads_penguin_overview_without_checking_in(monkey
 	assert result.success is True
 	assert result.after_quota == 17.25
 	assert result.api_user == 'penguin-user-7'
-	assert result.username == 'penguin-demo'
+	assert result.username == 'Penguin209'
 	assert page.balance_reads == 1
 	assert page.claims == []
 	assert context.closed is True
@@ -313,7 +313,7 @@ def test_penguin_gemini_balance_snapshot_parser(result, balance, has_error):
 async def test_visible_login_waits_for_slider_before_opening_password_form(monkeypatch):
 	monkeypatch.setattr(penguin, 'solve_slider', AsyncMock(return_value=False))
 	account = Account(
-		id=7, name='penguin-demo', base_url='https://go.penguin.ooo',
+		id=7, name='Penguin209', base_url='https://go.penguin.ooo',
 		username='penguin@example.test', password='private-pass',
 	)
 	page = FakePage()
@@ -353,7 +353,7 @@ async def test_visible_login_waits_for_slider_before_opening_password_form(monke
 async def test_penguin_login_reuses_profile_and_clears_stale_failure(tmp_path, monkeypatch, headless):
 	store = AccountStore(tmp_path / 'penguin.db')
 	account = store.create(
-		name='penguin-demo', base_url='https://go.penguin.ooo',
+		name='Penguin209', base_url='https://go.penguin.ooo',
 		username='penguin@example.test', password='private-pass',
 	)
 	store.record_result(account.id, success=False, error='旧失败信息')
@@ -363,7 +363,7 @@ async def test_penguin_login_reuses_profile_and_clears_stale_failure(tmp_path, m
 
 	async def visible_login(saved_account, *, headless, allow_manual_captcha):
 		calls.append((saved_account.id, headless, allow_manual_captcha))
-		return CredentialCheck(True, kind='password', username='penguin-demo', api_user='penguin-user-7')
+		return CredentialCheck(True, kind='password', username='Penguin209', api_user='penguin-user-7')
 
 	monkeypatch.setattr(penguin, 'verify_credential', visible_login)
 	result = await service.penguin_browser_login(account.id, headless=headless)
@@ -381,7 +381,7 @@ async def test_penguin_login_reuses_profile_and_clears_stale_failure(tmp_path, m
 async def test_auth_center_slider_challenge_is_reported_without_claiming(monkeypatch):
 	monkeypatch.setattr(penguin, 'solve_slider', AsyncMock(return_value=False))
 	account = Account(
-		id=7, name='penguin-demo', base_url='https://go.penguin.ooo',
+		id=7, name='Penguin209', base_url='https://go.penguin.ooo',
 		username='penguin@example.test', password='private-pass',
 	)
 	page = FakePage()
@@ -502,7 +502,7 @@ async def test_slider_wait_retries_during_auth_page_navigation(monkeypatch):
 @pytest.mark.asyncio
 async def test_headless_checkin_solves_slider_then_verifies_session_before_claiming(monkeypatch):
 	account = Account(
-		id=7, name='penguin-demo', base_url='https://go.penguin.ooo',
+		id=7, name='Penguin209', base_url='https://go.penguin.ooo',
 		username='penguin@example.test', password='private-pass',
 	)
 	page = FakePage()
@@ -546,7 +546,7 @@ async def test_headless_checkin_solves_slider_then_verifies_session_before_claim
 async def test_checkin_service_dispatches_penguin_accounts_to_the_site_adapter(tmp_path, monkeypatch):
 	store = AccountStore(tmp_path / 'penguin.db')
 	account = store.create(
-		name='penguin-demo',
+		name='Penguin209',
 		base_url='https://go.penguin.ooo',
 		username='penguin@example.test',
 		password='private-pass',
@@ -579,7 +579,7 @@ async def test_credential_verification_dispatches_to_penguin_without_checking_in
 	store = AccountStore(tmp_path / 'penguin.db')
 	service = CheckInService(store)
 	account = store.create(
-		name='penguin-demo',
+		name='Penguin209',
 		base_url='https://go.penguin.ooo',
 		username='penguin@example.test',
 		password='private-pass',
@@ -591,7 +591,7 @@ async def test_credential_verification_dispatches_to_penguin_without_checking_in
 
 	async def verify(saved_account):
 		calls.append(saved_account.id)
-		return CredentialCheck(True, kind='password', username='penguin-demo')
+		return CredentialCheck(True, kind='password', username='Penguin209')
 
 	monkeypatch.setattr(newapi, 'probe', probe)
 	monkeypatch.setattr(penguin, 'verify_credential', verify)
@@ -600,6 +600,6 @@ async def test_credential_verification_dispatches_to_penguin_without_checking_in
 
 	assert result.ok is True
 	assert result.kind == 'password'
-	assert result.username == 'penguin-demo'
+	assert result.username == 'Penguin209'
 	assert calls == [account.id]
 	assert store.get(account.id).last_run_at is None

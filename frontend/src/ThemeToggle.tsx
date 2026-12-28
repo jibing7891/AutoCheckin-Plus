@@ -46,7 +46,7 @@ export default function ThemeToggle() {
           type="button"
           aria-label={label}
           title={label}
-          className="grid h-8 w-8 shrink-0 place-items-center rounded-medium text-default-500 outline-none transition-colors hover:bg-default-100 hover:text-default-700 focus-visible:ring-2 focus-visible:ring-focus"
+          className="grid h-10 w-10 shrink-0 place-items-center rounded-medium text-default-500 outline-none transition-colors hover:bg-default-100 hover:text-default-700 focus-visible:ring-2 focus-visible:ring-focus lg:h-8 lg:w-8"
         >
           <current.Icon className="h-[18px] w-[18px]" />
         </button>

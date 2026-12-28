@@ -1,6 +1,7 @@
 import json
 
 import httpx
+import pytest
 
 from panel import chatflows
 
@@ -46,6 +47,57 @@ async def test_model_list_uses_gateway_key_and_deduplicates_ids(monkeypatch):
 	assert requests[0].method == 'GET'
 	assert requests[0].url.path == '/v1/models'
 	assert requests[0].headers['authorization'] == 'Bearer gateway-key'
+
+
+def test_parse_model_list_preserves_order_and_case_and_trims_ids():
+	response = httpx.Response(200, json={
+		'code': 0, 'success': True, 'error': None, 'has_more': False, 'next_page': None,
+		'data': [{'id': ' m/B '}, {'id': 'm/a'}, {'id': 'm/B'}, {'id': 'm/b'}],
+	})
+	assert chatflows.parse_model_list(response) == ['m/B', 'm/a', 'm/b']
+
+
+@pytest.mark.parametrize('invalid', [
+	None, 'name', {}, {'id': 0}, {'id': ' '}, {'id': 'm\n'}, {'id': 'm\x7f'},
+	{'id': 'x' * 257}, {'id': 'prefix-gateway-key-suffix'},
+])
+def test_bad_item_invalidates_entire_catalog(invalid):
+	response = httpx.Response(200, json={'data': [{'id': 'valid'}, invalid]})
+	with pytest.raises(RuntimeError) as error:
+		chatflows.parse_model_list(response, 'gateway-key')
+	assert 'gateway-key' not in str(error.value)
+
+
+@pytest.mark.parametrize('fields', [
+	{'success': False}, {'error': {'message': 'private'}}, {'code': 403},
+	{'data': []}, {'data': None}, {'has_more': True}, {'next_page': 'private'},
+])
+def test_error_and_partial_responses_cannot_replace_the_catalog(fields):
+	response = httpx.Response(200, json={'data': [{'id': 'm'}], **fields})
+	with pytest.raises(RuntimeError) as error:
+		chatflows.parse_model_list(response)
+	assert 'private' not in str(error.value)
+
+
+@pytest.mark.parametrize('response', [
+	httpx.Response(401, json={'message': 'private'}),
+	httpx.Response(200, text='private'),
+	httpx.Response(200, json={'message': 'private'}),
+	httpx.Response(200, json=['private']),
+])
+def test_model_list_failure_never_echoes_remote_response(response):
+	with pytest.raises(RuntimeError) as error:
+		chatflows.parse_model_list(response)
+	assert 'private' not in str(error.value)
+	if response.status_code != 200:
+		assert 'HTTP 401' in str(error.value)
+
+
+async def test_list_models_rejects_an_echoed_key(monkeypatch):
+	use_responses(monkeypatch, [httpx.Response(200, json={'data': [{'id': 'gateway-key'}]})])
+	with pytest.raises(RuntimeError) as error:
+		await chatflows.list_models(SITE, 'gateway-key')
+	assert 'gateway-key' not in str(error.value)
 
 
 async def test_responses_api_sends_non_streaming_input_and_confirms_response(monkeypatch):

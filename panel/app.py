@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictBool
 
-from panel import announcements, chatflows, luna_lasso, luna_pot, newapi, ninek, promo, scheduler, stellaisle
+from panel import announcements, chatflows, luna_lasso, luna_pot, model_monitor, newapi, ninek, promo, scheduler, stellaisle, twelvezx_renewal
 from panel.service import CheckInService, CredentialCheck
 from panel.store import LOGIN_METHODS, MECHANISMS, AccountStore
 from panel.vendor.utils.browser import ProfileBusyError
@@ -144,6 +144,23 @@ class LuckyCardSettingsIn(BaseModel):
 class ChatRequestModelsIn(BaseModel):
 	api_key: Optional[str] = None
 	expected_base_url: Optional[str] = None
+
+
+class ModelCheckIn(BaseModel):
+	base_url: Optional[str] = None
+
+
+class TwelveZXRenewalSettingsIn(BaseModel):
+	enabled: StrictBool
+
+
+class TwelveZXRenewalRunIn(BaseModel):
+	interactive: StrictBool = False
+
+
+class ModelKeyIn(BaseModel):
+	base_url: str
+	api_key: Optional[str]
 
 
 class ChatRequestSettingsIn(BaseModel):
@@ -322,19 +339,25 @@ def create_app(
 
 	@asynccontextmanager
 	async def lifespan(_app: FastAPI):
-		task = asyncio.create_task(scheduler.loop(store, service)) if enable_scheduler else None
-		request_task = asyncio.create_task(scheduler.chat_request_loop(store, service)) if enable_scheduler else None
-		announcement_task = asyncio.create_task(announcements.loop(announcement_monitor)) if enable_scheduler else None
+		tasks = [
+			asyncio.create_task(scheduler.loop(store, service)),
+			asyncio.create_task(scheduler.chat_request_loop(store, service)),
+			asyncio.create_task(announcements.loop(announcement_monitor)),
+			asyncio.create_task(model_monitor.loop(models)),
+			asyncio.create_task(twelvezx_renewal.loop(renewal_monitor)),
+		] if enable_scheduler else []
 		try:
 			yield
 		finally:
-			for background_task in (task, request_task, announcement_task):
-				if background_task:
-					background_task.cancel()
-			await asyncio.gather(*(t for t in (task, request_task, announcement_task) if t), return_exceptions=True)
+			for task in tasks:
+				task.cancel()
+			await asyncio.gather(*tasks, return_exceptions=True)
+			await renewal_monitor.close()
 
 	app = FastAPI(title='Check-in Panel', lifespan=lifespan)
 	announcement_monitor = announcements.AnnouncementMonitor(store, service)
+	models = model_monitor.ModelMonitor(store)
+	renewal_monitor = twelvezx_renewal.RenewalMonitor(store)
 	# Exact public origins explicitly configured by the operator also authorize their Host.
 	# A proxy can preserve Host or forward to loopback; no forwarded header grants trust.
 	allowed_origins = {item.strip().rstrip('/') for item in os.getenv('PANEL_ALLOWED_ORIGINS', '').split(',') if item.strip()}
@@ -405,6 +428,72 @@ def create_app(
 	@app.get('/api/accounts', response_model=list[AccountOut])
 	def list_accounts():
 		return [_account(a, store) for a in store.list()]
+
+	@app.get('/api/model-monitor')
+	def model_snapshot():
+		return {**store.model_snapshot(), 'interval_minutes': model_monitor.TICK_S // 60 if enable_scheduler else None}
+
+	@app.post('/api/model-monitor/check')
+	async def check_models(payload: Optional[ModelCheckIn] = None):
+		try:
+			return await models.check_once(payload.base_url if payload else None)
+		except LookupError:
+			raise HTTPException(status_code=404, detail='站点已变更或删除') from None
+
+	@app.put('/api/model-monitor/key')
+	def set_model_key(payload: ModelKeyIn):
+		try:
+			if not store.set_model_key(payload.base_url, payload.api_key):
+				raise HTTPException(status_code=404, detail='站点已变更或删除')
+		except ValueError as exc:
+			raise HTTPException(status_code=422, detail=str(exc)) from None
+		return {'saved': True}
+
+	@app.post('/api/model-monitor/read-all')
+	def mark_all_models_read():
+		return {'marked_read': store.mark_model_changes_read()}
+
+	@app.get('/api/12zx-renewal')
+	def twelvezx_renewal_snapshot():
+		return renewal_monitor.snapshot(enabled=enable_scheduler)
+
+	@app.post('/api/12zx-renewal/check')
+	async def check_twelvezx_renewal():
+		return await renewal_monitor.check_once()
+
+	def _renewal_account(account_id: int):
+		account = _require(account_id)
+		if not account.enabled or not twelvezx_renewal.matches_site(account.base_url):
+			raise HTTPException(status_code=400, detail='仅支持已启用的 12ZX 官方站点账号')
+		return account
+
+	@app.put('/api/12zx-renewal/{account_id}/settings')
+	async def set_twelvezx_renewal(account_id: int, payload: TwelveZXRenewalSettingsIn):
+		account = _renewal_account(account_id)
+		if payload.enabled and not enable_scheduler:
+			raise HTTPException(status_code=409, detail='面板调度已关闭，无法开启自动续期')
+		if not store.set_renewal_enabled(account, payload.enabled):
+			raise HTTPException(status_code=409, detail='账号已变更，请刷新重试')
+		if payload.enabled:
+			renewal_monitor.start(account, manual=False)
+		else:
+			await renewal_monitor.cancel_if_inactive(account_id)
+		return {'enabled': payload.enabled}
+
+	@app.post('/api/12zx-renewal/{account_id}/run')
+	async def run_twelvezx_renewal(account_id: int, payload: Optional[TwelveZXRenewalRunIn] = None):
+		if not renewal_monitor.start(
+			_renewal_account(account_id), manual=True,
+			interactive=payload.interactive if payload is not None else True,
+		):
+			raise HTTPException(status_code=409, detail='续期任务正在运行或账号已变更，请刷新查看')
+		return {'started': True}
+
+	@app.post('/api/model-monitor/{change_id}/read')
+	def mark_model_read(change_id: int):
+		if not store.mark_model_changes_read(change_id):
+			raise HTTPException(status_code=404, detail='未找到模型变更记录')
+		return {'marked_read': True}
 
 	@app.get('/api/announcements')
 	def list_announcements():
@@ -721,6 +810,12 @@ def create_app(
 			result = await service.penguin_browser_login(account_id, headless=payload.headless)
 			if not result.ok:
 				raise HTTPException(status_code=400, detail=result.reason or '企鹅站浏览器登录未完成。')
+			return {'session_stored': True, 'username': result.username, 'warning': None}
+		from panel import sub2api_calendar
+		if account.login_method == 'github' and sub2api_calendar.is_hiyo_site(account.base_url):
+			result = await service.hiyo_browser_login(account_id)
+			if not result.ok:
+				raise HTTPException(status_code=400, detail=result.reason or 'Hiyo Free GitHub 授权未完成。')
 			return {'session_stored': True, 'username': result.username, 'warning': None}
 		try:
 			# Imported inside the try because it is not always importable: the container

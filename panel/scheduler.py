@@ -116,8 +116,11 @@ def due(account: Account, now: Optional[datetime] = None) -> bool:
 	if not (account.has_password or account.access_token or account.session):
 		return False
 	now = now or datetime.now().astimezone()
+	# Interpret the account's HH:MM gate in the machine's local timezone even
+	# when a caller supplies an aware UTC instant.
+	local_now = now.astimezone()
 	# 还没到今天的启动时刻：等。这一条就是用户设置生效的地方。
-	if now.timestamp() < attempt_gate(account, now):
+	if local_now.timestamp() < attempt_gate(account, local_now):
 		return False
 	if not account.last_run_at:
 		return True
@@ -131,7 +134,7 @@ def due(account: Account, now: Optional[datetime] = None) -> bool:
 		# ordinary failure backoff and potentially sleeping through that period.
 		return now.timestamp() - ran_at >= TICK_S
 	if account.last_success or account.last_checkin_unavailable:
-		return ran_at < _today_start(now)
+		return ran_at < _today_start(local_now)
 	return time.time() - ran_at >= backoff_s(account.failures)
 
 
